@@ -63,7 +63,24 @@ enum WatermarkRenderer {
         let fontSize: CGFloat
     }
 
+    /// Layout depends on everything except position, so dragging hits this cache.
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cache: (key: WatermarkSettings, size: CGSize, block: Block)?
+
     private static func block(_ s: WatermarkSettings, imageSize: CGSize) -> Block {
+        var key = s
+        key.x = 0; key.y = 0
+        cacheLock.lock()
+        if let c = cache, c.key == key, c.size == imageSize { cacheLock.unlock(); return c.block }
+        cacheLock.unlock()
+        let b = makeBlock(s, imageSize: imageSize)
+        cacheLock.lock()
+        cache = (key, imageSize, b)
+        cacheLock.unlock()
+        return b
+    }
+
+    private static func makeBlock(_ s: WatermarkSettings, imageSize: CGSize) -> Block {
         let fs = max(1, CGFloat(s.sizePercent) / 100 * min(imageSize.width, imageSize.height))
         let f = font(s, size: fs)
         let color = CGColor(srgbRed: s.red, green: s.green, blue: s.blue, alpha: 1)
@@ -127,14 +144,7 @@ enum WatermarkRenderer {
         ctx.setAlpha(CGFloat(s.opacity))
         ctx.beginTransparencyLayer(auxiliaryInfo: nil) // group opacity: fill + outline don't double up
 
-        func drawBlock(at p: CGPoint) {
-            var baseline = p.y + b.size.height / 2 - b.ascent
-            for (line, width) in b.lines {
-                ctx.textPosition = CGPoint(x: p.x - width / 2, y: baseline)
-                CTLineDraw(line, ctx)
-                baseline -= b.lineHeight
-            }
-        }
+        func drawBlock(at p: CGPoint) { WatermarkRenderer.drawBlock(b, in: ctx, at: p) }
 
         switch s.layout {
         case .single:
@@ -158,6 +168,39 @@ enum WatermarkRenderer {
 
         ctx.endTransparencyLayer()
         ctx.restoreGState()
+    }
+
+    private static func drawBlock(_ b: Block, in ctx: CGContext, at p: CGPoint) {
+        var baseline = p.y + b.size.height / 2 - b.ascent
+        for (line, width) in b.lines {
+            ctx.textPosition = CGPoint(x: p.x - width / 2, y: baseline)
+            CTLineDraw(line, ctx)
+            baseline -= b.lineHeight
+        }
+    }
+
+    /// Padding around the stamp so outlines and descenders aren't clipped (fraction of font size).
+    static let stampPad = 0.25
+
+    /// The unrotated text block alone, at `pixelsPerImagePixel` scale. On screen it is positioned and
+    /// rotated by SwiftUI, so dragging needs no re-render. Same drawing code as the export.
+    static func stamp(_ s: WatermarkSettings, imageSize: CGSize, pixelsPerImagePixel k: CGFloat) -> (CGImage, CGSize)? {
+        guard s.isVisible else { return nil }
+        let b = block(s, imageSize: imageSize)
+        let pad = b.fontSize * stampPad
+        let size = CGSize(width: b.size.width + pad * 2, height: b.size.height + pad * 2) // image pixels
+        let w = max(1, Int(ceil(size.width * k))), h = max(1, Int(ceil(size.height * k)))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.scaleBy(x: k, y: k)
+        ctx.textMatrix = .identity
+        ctx.setAlpha(CGFloat(s.opacity))
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        drawBlock(b, in: ctx, at: CGPoint(x: size.width / 2, y: size.height / 2))
+        ctx.endTransparencyLayer()
+        guard let img = ctx.makeImage() else { return nil }
+        return (img, size)
     }
 
     /// Small upright layer for the on-screen preview.

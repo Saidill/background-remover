@@ -7,13 +7,21 @@ struct Inspector: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                switch model.tool {
-                case .background: BackgroundPanel(model: model)
-                case .watermark: WatermarkPanel(model: model)
+                Group {
+                    switch model.tool {
+                    case .background: VStack(alignment: .leading, spacing: 22) { BackgroundPanel(model: model) }
+                    case .watermark: VStack(alignment: .leading, spacing: 22) { WatermarkPanel(model: model) }
+                    }
                 }
+                .id(model.tool)
+                .transition(.asymmetric(insertion: .opacity.combined(with: .offset(x: 8)), removal: .opacity))
                 OutputPanel(model: model, number: model.tool == .background ? 3 : 5)
             }
             .padding(18)
+            .animation(Theme.Motion.standard, value: model.tool)
+            .animation(Theme.Motion.standard, value: model.mode)
+            .animation(Theme.Motion.standard, value: model.watermark.layout)
+            .animation(Theme.Motion.standard, value: model.watermark.enabled)
         }
         .scrollIndicators(.never)
         .frame(width: 286)
@@ -47,6 +55,7 @@ private struct BackgroundPanel: View {
                     ColorSquares(colors: swatches, isSelected: { $0 == model.color }) { model.color = $0 }
                     ColorPicker("", selection: $model.color, supportsOpacity: false).labelsHidden().frame(width: 30)
                 }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
 
@@ -56,13 +65,14 @@ private struct BackgroundPanel: View {
                 FlatSlider(title: "Sharpness", value: $model.crisp, range: 1...4) { String(format: "%.1f", $0) }
                 FlatSlider(title: "Trim halo", value: $model.trim, range: 0...0.4) { "\(Int($0 * 250))%" }
             }
+            .transition(.opacity.combined(with: .move(edge: .top)))
         }
     }
 
     private var hint: String {
         switch model.mode {
         case .keep: return "Original background, untouched. Use with a watermark for documents."
-        case .remove: return "Subject on transparency. JPEG sources export as PNG."
+        case .remove: return "Subject on transparency. JPEG sources export as HEIC (small, transparent); PNG is available."
         case .color: return "Subject on a solid color."
         }
     }
@@ -97,7 +107,8 @@ private struct WatermarkPanel: View {
                 .background(Theme.raised)
                 .overlay(Rectangle().strokeBorder(Theme.line))
             HStack(spacing: 6) {
-                fontMenu
+                FontMenu(fontName: model.watermark.fontName, families: fontFamilies) { model.watermark.fontName = $0 }
+                    .equatable()
                 Button("B") { model.watermark.bold.toggle() }
                     .buttonStyle(OutlineButtonStyle(active: model.watermark.bold))
                     .help("Bold")
@@ -138,7 +149,7 @@ private struct WatermarkPanel: View {
             SegmentedBar(options: WatermarkSettings.Layout.allCases.map { ($0, $0.rawValue) }, selection: wm.layout)
             if model.watermark.layout == .single {
                 HStack(alignment: .top, spacing: 16) {
-                    AlignGrid(selected: model.currentAlign) { model.align($0) }
+                    AlignGrid(selected: model.currentAlign) { a in withAnimation(Theme.Motion.standard) { model.align(a) } }
                     VStack(alignment: .leading, spacing: 6) {
                         Text("AUTO-ALIGN").font(.system(size: 9, weight: .bold)).tracking(1.2).foregroundStyle(Theme.sky)
                         Text("Pick a spot, or drag the text on the canvas. It snaps to center and margins.")
@@ -154,33 +165,8 @@ private struct WatermarkPanel: View {
         }
         .disabled(!model.watermark.enabled)
         .onAppear {
-            if fontFamilies.isEmpty { fontFamilies = NSFontManager.shared.availableFontFamilies }
+            if fontFamilies.isEmpty { fontFamilies = FontMenu.allFamilies }
         }
-    }
-
-    private var fontMenu: some View {
-        Menu {
-            ForEach(WatermarkSettings.builtInFonts, id: \.self) { f in
-                Button(f) { model.watermark.fontName = f }
-            }
-            Divider()
-            ForEach(fontFamilies, id: \.self) { f in
-                Button(f) { model.watermark.fontName = f }
-            }
-        } label: {
-            HStack {
-                Text(model.watermark.fontName).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
-            }
-            .foregroundStyle(Theme.paper)
-            .padding(.horizontal, 8).frame(height: 26)
-            .overlay(Rectangle().strokeBorder(Theme.line))
-            .contentShape(Rectangle())
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
     }
 
     private func setColor(_ c: Color) {
@@ -199,6 +185,38 @@ private struct WatermarkPanel: View {
             let c = WatermarkRenderer.center(for: a, old, imageSize: src.uprightSize)
             return abs(c.x - old.x) < 0.002 && abs(c.y - old.y) < 0.002
         }) { model.align(a) }
+    }
+}
+
+/// Font picker. Equatable on the font name, so the ~300-item menu isn't rebuilt on every inspector update.
+private struct FontMenu: View, Equatable {
+    let fontName: String
+    let families: [String]
+    let pick: (String) -> Void
+
+    static let allFamilies = NSFontManager.shared.availableFontFamilies
+
+    static func == (a: FontMenu, b: FontMenu) -> Bool { a.fontName == b.fontName && a.families.count == b.families.count }
+
+    var body: some View {
+        Menu {
+            ForEach(WatermarkSettings.builtInFonts, id: \.self) { f in Button(f) { pick(f) } }
+            Divider()
+            ForEach(families, id: \.self) { f in Button(f) { pick(f) } }
+        } label: {
+            HStack {
+                Text(fontName).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+            }
+            .foregroundStyle(Theme.paper)
+            .padding(.horizontal, 8).frame(height: 26)
+            .overlay(Rectangle().strokeBorder(Theme.line))
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
     }
 }
 
@@ -285,6 +303,6 @@ private struct OutputPanel: View {
 
     private func label(for t: UTType) -> String {
         let ext = t.preferredFilenameExtension?.uppercased() ?? t.identifier
-        return (t == .png || t == .tiff) ? "\(ext) — lossless" : "\(ext) — max quality"
+        return (t == .png || t == .tiff) ?"\(ext) — lossless" : "\(ext) — max quality"
     }
 }

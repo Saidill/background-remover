@@ -1,37 +1,47 @@
 import SwiftUI
 
+/// Mouse position, kept out of the main view tree: only the small views that show it
+/// (ruler markers, loupe, status-bar readout) observe this, so hovering never re-renders the window.
+@MainActor
+final class PointerModel: ObservableObject {
+    @Published var location: CGPoint?   // canvas coordinates
+    @Published var pixel: CGPoint?      // upright image pixel coordinates
+}
+
 /// The drafting table: grid paper, pixel rulers, crop marks, before/after split, loupe and
-/// (in the Watermark tool) draggable watermark with snapping guides.
+/// (in the Watermark tool) a draggable watermark with snapping guides.
 struct CanvasView: View {
     @ObservedObject var model: EditorModel
+    let pointer: PointerModel
     let before: NSImage
-    let pixelSize: CGSize // upright
+    let pixelSize: CGSize // upright, full resolution
     let loupeEnabled: Bool
-    @Binding var cursor: CGPoint? // image pixel coordinates, for the status bar
 
     @State private var split: CGFloat = 0.5
-    @State private var hover: CGPoint?
     @State private var dragOffset: CGSize?
+    @State private var dragPosition: CGPoint? // live position while dragging; committed on release
     @State private var guides: (x: CGFloat?, y: CGFloat?) = (nil, nil)
 
-    private let ruler: CGFloat = 22
-    private let loupeSize: CGFloat = 180
+    static let ruler: CGFloat = 22
     private var watermarkTool: Bool { model.tool == .watermark }
     private var showsSplit: Bool { !watermarkTool && model.afterImage != nil && model.mode != .keep }
 
     var body: some View {
         GeometryReader { geo in
-            let fit = fitRect(in: geo.size)
+            let fit = Self.fitRect(in: geo.size, pixelSize: pixelSize)
             ZStack(alignment: .topLeading) {
                 BlueprintGrid()
                 imageStack(fit: fit)
-                CropMarks().stroke(Theme.sky, lineWidth: 1).frame(width: fit.width, height: fit.height)
+                CropMarks().stroke(Theme.sky, lineWidth: 1)
+                    .frame(width: fit.width, height: fit.height)
                     .offset(x: fit.minX, y: fit.minY)
-                Rulers(fit: fit, pixelSize: pixelSize, thickness: ruler, cursor: hover.flatMap { fit.contains($0) ? $0 : nil })
+                RulerTicks(fit: fit, pixelSize: pixelSize).equatable()
+                RulerCursor(pointer: pointer, fit: fit)
                 if showsSplit { divider(fit: fit); tags(fit: fit) }
                 if watermarkTool { watermarkChrome(fit: fit) }
-                if loupeEnabled, dragOffset == nil, let p = hover, fit.contains(p) {
-                    loupe(at: p, fit: fit, container: geo.size)
+                if loupeEnabled && dragPosition == nil {
+                    LoupeView(model: model, pointer: pointer, fit: fit, container: geo.size,
+                              split: showsSplit ? split : nil)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
@@ -39,50 +49,76 @@ struct CanvasView: View {
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { v in
-                    hover = v.location
+                    track(v.location, fit: fit)
                     if watermarkTool { dragWatermark(v, fit: fit) }
                     else if showsSplit { split = min(1, max(0, (v.location.x - fit.minX) / fit.width)) }
                 }
-                .onEnded { _ in dragOffset = nil; guides = (nil, nil) })
+                .onEnded { _ in endDrag() })
             .onContinuousHover { phase in
-                if case .active(let p) = phase {
-                    hover = p
-                    cursor = fit.contains(p)
-                        ? CGPoint(x: (p.x - fit.minX) / fit.width * pixelSize.width,
-                                  y: (p.y - fit.minY) / fit.height * pixelSize.height) : nil
-                } else { hover = nil; cursor = nil }
+                if case .active(let p) = phase { track(p, fit: fit) } else { pointer.location = nil; pointer.pixel = nil }
             }
         }
         .background(Theme.ink)
     }
 
-    private func fitRect(in size: CGSize) -> CGRect {
+    static func fitRect(in size: CGSize, pixelSize: CGSize) -> CGRect {
         let pad: CGFloat = 40
         let avail = CGRect(x: ruler + pad, y: ruler + pad,
-                           width: size.width - ruler - pad * 2, height: size.height - ruler - pad * 2)
+                           width: max(1, size.width - ruler - pad * 2), height: max(1, size.height - ruler - pad * 2))
         let scale = min(avail.width / pixelSize.width, avail.height / pixelSize.height)
         let w = pixelSize.width * scale, h = pixelSize.height * scale
         return CGRect(x: avail.midX - w / 2, y: avail.midY - h / 2, width: w, height: h)
     }
 
+    private func track(_ p: CGPoint, fit: CGRect) {
+        pointer.location = p
+        pointer.pixel = fit.contains(p)
+            ? CGPoint(x: (p.x - fit.minX) / fit.width * pixelSize.width, y: (p.y - fit.minY) / fit.height * pixelSize.height)
+            : nil
+    }
+
     // MARK: Image layers
 
-    @ViewBuilder
     private func imageStack(fit: CGRect) -> some View {
-        let after = model.afterImage ?? before
         ZStack(alignment: .topLeading) {
-            if model.mode == .remove { Checkerboard() }
-            Image(nsImage: after).resizable().interpolation(.high)
-            if let wm = model.watermarkPreview { Image(nsImage: wm).resizable().interpolation(.high) }
+            if model.mode == .remove { Checkerboard().transition(.opacity) }
+            if let after = model.afterImage {
+                Image(nsImage: after).resizable().interpolation(.medium)
+                    .id(model.afterVersion)
+                    .transition(.opacity) // cross-dissolve between results
+            } else {
+                Image(nsImage: before).resizable().interpolation(.medium)
+            }
+            if let layer = model.watermarkLayer {
+                Image(nsImage: layer).resizable().interpolation(.medium).allowsHitTesting(false)
+            }
             if showsSplit {
-                Image(nsImage: before).resizable().interpolation(.high)
+                Image(nsImage: before).resizable().interpolation(.medium)
                     .mask(alignment: .leading) { Rectangle().frame(width: fit.width * split) }
             }
-            if model.isAnalyzing { Theme.ink.opacity(0.45) }
+            if model.isAnalyzing { Theme.ink.opacity(0.45).transition(.opacity) }
         }
         .frame(width: fit.width, height: fit.height)
+        .overlay(alignment: .topLeading) { stamp(fit: fit) }
+        .clipped()
         .overlay(Rectangle().strokeBorder(Theme.line))
         .offset(x: fit.minX, y: fit.minY)
+        .animation(Theme.Motion.standard, value: model.mode)
+        .animation(Theme.Motion.standard, value: model.isAnalyzing)
+    }
+
+    /// Single-layout watermark: a pre-rendered stamp, positioned and rotated by SwiftUI.
+    @ViewBuilder
+    private func stamp(fit: CGRect) -> some View {
+        if let st = model.watermarkStamp, model.watermark.layout == .single, model.watermark.isVisible {
+            let scale = fit.width / pixelSize.width
+            let pos = dragPosition ?? CGPoint(x: model.watermark.x, y: model.watermark.y)
+            Image(nsImage: st.image).resizable().interpolation(.medium)
+                .frame(width: st.size.width * scale, height: st.size.height * scale)
+                .rotationEffect(.degrees(-model.watermark.rotation))
+                .position(x: pos.x * fit.width, y: pos.y * fit.height)
+                .allowsHitTesting(false)
+        }
     }
 
     private func divider(fit: CGRect) -> some View {
@@ -94,6 +130,7 @@ struct CanvasView: View {
         }
         .position(x: x, y: fit.midY)
         .allowsHitTesting(false)
+        .transition(.opacity)
     }
 
     private func tags(fit: CGRect) -> some View {
@@ -107,20 +144,19 @@ struct CanvasView: View {
         .allowsHitTesting(false)
     }
 
-    // MARK: Watermark
+    // MARK: Watermark drag
 
     @ViewBuilder
     private func watermarkChrome(fit: CGRect) -> some View {
         let s = model.watermark
-        if s.isVisible && s.layout == .single {
+        if s.isVisible && s.layout == .single, let st = model.watermarkStamp {
             let scale = fit.width / pixelSize.width
-            let b = WatermarkRenderer.blockSize(s, imageSize: pixelSize)
-            let pad: CGFloat = 6
+            let pos = dragPosition ?? CGPoint(x: s.x, y: s.y)
             Rectangle()
-                .stroke(Theme.sky, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                .frame(width: b.width * scale + pad * 2, height: b.height * scale + pad * 2)
+                .stroke(dragPosition == nil ? Theme.sky : Theme.accent, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                .frame(width: st.size.width * scale, height: st.size.height * scale)
                 .rotationEffect(.degrees(-s.rotation))
-                .position(x: fit.minX + s.x * fit.width, y: fit.minY + s.y * fit.height)
+                .position(x: fit.minX + pos.x * fit.width, y: fit.minY + pos.y * fit.height)
                 .allowsHitTesting(false)
         }
         Path { p in
@@ -137,17 +173,18 @@ struct CanvasView: View {
         .allowsHitTesting(false)
     }
 
+    /// Moves a local position only (no model updates, no re-render); committed on release.
     private func dragWatermark(_ v: DragGesture.Value, fit: CGRect) {
-        guard model.watermark.isVisible, model.watermark.layout == .single else { return }
         let s = model.watermark
-        let center = CGPoint(x: fit.minX + s.x * fit.width, y: fit.minY + s.y * fit.height)
+        guard s.isVisible, s.layout == .single else { return }
         if dragOffset == nil {
+            let center = CGPoint(x: fit.minX + s.x * fit.width, y: fit.minY + s.y * fit.height)
             dragOffset = CGSize(width: center.x - v.startLocation.x, height: center.y - v.startLocation.y)
         }
         var nx = (v.location.x + dragOffset!.width - fit.minX) / fit.width
         var ny = (v.location.y + dragOffset!.height - fit.minY) / fit.height
 
-        // Snap to center and to the margin-aligned edges (within 8 pt on screen).
+        // Snap to center and the margin-aligned edges (within 8 pt on screen).
         let tl = WatermarkRenderer.center(for: .topLeft, s, imageSize: pixelSize)
         let br = WatermarkRenderer.center(for: .bottomRight, s, imageSize: pixelSize)
         let threshold: CGFloat = 8
@@ -155,48 +192,84 @@ struct CanvasView: View {
         for t in [0.5, tl.x, br.x] where abs(nx - t) * fit.width < threshold { nx = t; gx = t; break }
         for t in [0.5, tl.y, br.y] where abs(ny - t) * fit.height < threshold { ny = t; gy = t; break }
         guides = (gx, gy)
-        model.watermark.x = min(1, max(0, nx))
-        model.watermark.y = min(1, max(0, ny))
+        dragPosition = CGPoint(x: min(1, max(0, nx)), y: min(1, max(0, ny)))
     }
 
-    // MARK: Loupe
+    private func endDrag() {
+        if let p = dragPosition {
+            model.watermark.x = p.x
+            model.watermark.y = p.y
+        }
+        dragOffset = nil
+        dragPosition = nil
+        guides = (nil, nil)
+    }
+}
 
-    /// Real pixels, no smoothing, at ≥ 2× — for checking edge sharpness.
-    private func loupe(at p: CGPoint, fit: CGRect, container: CGSize) -> some View {
-        let zoom = max(2, pixelSize.width / fit.width * 2)
-        let onBefore = showsSplit && p.x < fit.minX + fit.width * split
-        let image = onBefore ? before : (model.afterImage ?? before)
-        let lx = p.x - fit.minX, ly = p.y - fit.minY
+// MARK: - Loupe
+
+/// Shows real pixels (full resolution once settled, otherwise the preview) by cropping a small
+/// region — never scaling a huge image.
+private struct LoupeView: View {
+    @ObservedObject var model: EditorModel
+    @ObservedObject var pointer: PointerModel
+    let fit: CGRect
+    let container: CGSize
+    let split: CGFloat?
+
+    private let size: CGFloat = 180
+    private let pointsPerPixel: CGFloat = 2
+
+    var body: some View {
+        if let p = pointer.location, fit.contains(p) {
+            let onBefore = split.map { p.x < fit.minX + fit.width * $0 } ?? false
+            let fullRes = onBefore ? model.loupeBefore : model.loupeAfter
+            let image = fullRes ?? (onBefore ? model.proxyBefore : (model.proxyAfter ?? model.proxyBefore))
+            if let image {
+                content(image: image, p: p, onBefore: onBefore, isFull: fullRes != nil)
+            }
+        }
+    }
+
+    private func content(image: CGImage, p: CGPoint, onBefore: Bool, isFull: Bool) -> some View {
+        let px = (p.x - fit.minX) / fit.width * CGFloat(image.width)
+        let py = (p.y - fit.minY) / fit.height * CGFloat(image.height)
+        let side = size / pointsPerPixel
+        let crop = CGRect(x: (px - side / 2).rounded(), y: (py - side / 2).rounded(), width: side, height: side)
+        let visible = crop.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let cropped = visible.isNull ? nil : image.cropping(to: visible)
         let pos = CGPoint(
-            x: min(max(p.x + loupeSize * 0.7, loupeSize / 2 + 8), container.width - loupeSize / 2 - 8),
-            y: min(max(p.y - loupeSize * 0.7, loupeSize / 2 + 8), container.height - loupeSize / 2 - 30))
+            x: min(max(p.x + size * 0.7, size / 2 + 8), container.width - size / 2 - 8),
+            y: min(max(p.y - size * 0.7, size / 2 + 8), container.height - size / 2 - 30))
 
         return VStack(spacing: 0) {
             ZStack(alignment: .topLeading) {
                 if model.mode == .remove && !onBefore { Checkerboard() } else { Theme.ink }
-                Image(nsImage: image).resizable().interpolation(.none)
-                    .frame(width: fit.width * zoom, height: fit.height * zoom)
-                    .offset(x: loupeSize / 2 - lx * zoom, y: loupeSize / 2 - ly * zoom)
+                if let cropped {
+                    Image(decorative: cropped, scale: 1).resizable().interpolation(.none)
+                        .frame(width: visible.width * pointsPerPixel, height: visible.height * pointsPerPixel)
+                        .offset(x: (visible.minX - crop.minX) * pointsPerPixel, y: (visible.minY - crop.minY) * pointsPerPixel)
+                }
             }
-            .frame(width: loupeSize, height: loupeSize, alignment: .topLeading)
+            .frame(width: size, height: size, alignment: .topLeading)
             .clipped()
             .overlay(Path { path in
-                let c = loupeSize / 2
+                let c = size / 2
                 path.move(to: CGPoint(x: c - 10, y: c)); path.addLine(to: CGPoint(x: c + 10, y: c))
                 path.move(to: CGPoint(x: c, y: c - 10)); path.addLine(to: CGPoint(x: c, y: c + 10))
             }.stroke(Theme.accent, lineWidth: 1))
             .overlay(Rectangle().strokeBorder(Theme.accent, lineWidth: 1.5))
 
-            Text("\(onBefore ? "ORIGINAL" : "RESULT")  \(String(format: "%.1f", zoom / 2))×")
+            Text("\(onBefore ? "ORIGINAL" : "RESULT")  ·  \(isFull ? "1:1 PIXELS" : "PREVIEW")")
                 .font(Theme.mono(9, .bold)).foregroundStyle(.white)
-                .frame(width: loupeSize, height: 20).background(Theme.accent)
+                .frame(width: size, height: 20).background(isFull ? Theme.accent : Theme.raised)
         }
         .position(pos)
         .allowsHitTesting(false)
     }
 }
 
-// MARK: - Pieces
+// MARK: - Static pieces
 
 struct Tag: View {
     let text: String
@@ -207,53 +280,54 @@ struct Tag: View {
     }
 }
 
-struct Checkerboard: View {
-    var body: some View {
-        Canvas { ctx, size in
-            let s: CGFloat = 10
-            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Theme.checkA))
-            for row in 0..<Int(ceil(size.height / s)) {
-                for col in 0..<Int(ceil(size.width / s)) where (row + col).isMultiple(of: 2) {
-                    ctx.fill(Path(CGRect(x: CGFloat(col) * s, y: CGFloat(row) * s, width: s, height: s)),
-                             with: .color(Theme.checkB))
-                }
-            }
-        }
+/// Renders a small tile once; the view is then a single pattern fill.
+private enum Tiles {
+    static func make(size: CGFloat, draw: (CGContext) -> Void) -> Image {
+        let scale: CGFloat = 2
+        let px = Int(size * scale)
+        let ctx = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.scaleBy(x: scale, y: scale)
+        draw(ctx)
+        return Image(decorative: ctx.makeImage()!, scale: scale)
     }
+
+    static func cg(_ c: Color) -> CGColor { NSColor(c).cgColor }
+
+    static let checker: Image = make(size: 20) { ctx in
+        ctx.setFillColor(cg(Theme.checkA)); ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        ctx.setFillColor(cg(Theme.checkB))
+        ctx.fill(CGRect(x: 0, y: 0, width: 10, height: 10)); ctx.fill(CGRect(x: 10, y: 10, width: 10, height: 10))
+    }
+
+    static let grid: Image = make(size: 120) { ctx in
+        ctx.setFillColor(cg(Theme.ink)); ctx.fill(CGRect(x: 0, y: 0, width: 120, height: 120))
+        ctx.setFillColor(cg(Theme.gridMinor))
+        for i in 1..<5 {
+            ctx.fill(CGRect(x: CGFloat(i) * 24, y: 0, width: 1, height: 120))
+            ctx.fill(CGRect(x: 0, y: CGFloat(i) * 24, width: 120, height: 1))
+        }
+        ctx.setFillColor(cg(Theme.gridMajor))
+        ctx.fill(CGRect(x: 0, y: 0, width: 1, height: 120))
+        ctx.fill(CGRect(x: 0, y: 119, width: 120, height: 1))
+    }
+}
+
+struct Checkerboard: View {
+    var body: some View { Rectangle().fill(ImagePaint(image: Tiles.checker)) }
 }
 
 /// Static drafting-paper grid (minor every 24 pt, major every 120 pt).
 struct BlueprintGrid: View {
-    var body: some View {
-        Canvas { ctx, size in
-            var minor = Path(), major = Path()
-            let step: CGFloat = 24
-            for i in 0...Int(size.width / step) {
-                let x = CGFloat(i) * step
-                let pts = [CGPoint(x: x, y: 0), CGPoint(x: x, y: size.height)]
-                if i % 5 == 0 { major.addLines(pts) } else { minor.addLines(pts) }
-            }
-            for i in 0...Int(size.height / step) {
-                let y = CGFloat(i) * step
-                let pts = [CGPoint(x: 0, y: y), CGPoint(x: size.width, y: y)]
-                if i % 5 == 0 { major.addLines(pts) } else { minor.addLines(pts) }
-            }
-            ctx.stroke(minor, with: .color(Theme.gridMinor), lineWidth: 1)
-            ctx.stroke(major, with: .color(Theme.gridMajor), lineWidth: 1)
-        }
-    }
+    var body: some View { Rectangle().fill(ImagePaint(image: Tiles.grid)) }
 }
 
-private extension Path {
-    mutating func addLines(_ pts: [CGPoint]) { move(to: pts[0]); addLine(to: pts[1]) }
-}
-
-/// Top and left rulers in image pixel units, with a cursor marker.
-struct Rulers: View {
+/// Ruler ticks and labels in image pixel units. Equatable: redraws only when the layout changes.
+struct RulerTicks: View, Equatable {
     let fit: CGRect
     let pixelSize: CGSize
-    let thickness: CGFloat
-    let cursor: CGPoint?
+    private var thickness: CGFloat { CanvasView.ruler }
 
     var body: some View {
         Canvas { ctx, size in
@@ -261,15 +335,18 @@ struct Rulers: View {
             ctx.fill(Path(CGRect(x: 0, y: 0, width: thickness, height: size.height)), with: .color(Theme.panel))
 
             let ppp = pixelSize.width / fit.width // image pixels per point
-            let major = niceStep(64 * ppp)
+            let major = Self.niceStep(64 * ppp)
             let minor = major / 5
             var ticks = Path()
+            func isMajor(_ v: CGFloat) -> Bool {
+                let r = v.truncatingRemainder(dividingBy: major)
+                return r < 0.001 || abs(r - major) < 0.001
+            }
             var v: CGFloat = 0
             while v <= pixelSize.width + 0.5 {
                 let x = fit.minX + v / ppp
-                let isMajor = abs(v.truncatingRemainder(dividingBy: major)) < 0.001 || abs(v.truncatingRemainder(dividingBy: major) - major) < 0.001
-                ticks.move(to: CGPoint(x: x, y: thickness)); ticks.addLine(to: CGPoint(x: x, y: thickness - (isMajor ? 9 : 4)))
-                if isMajor {
+                ticks.move(to: CGPoint(x: x, y: thickness)); ticks.addLine(to: CGPoint(x: x, y: thickness - (isMajor(v) ? 9 : 4)))
+                if isMajor(v) {
                     ctx.draw(Text(verbatim: "\(Int(v))").font(Theme.mono(8)).foregroundColor(Theme.sky),
                              at: CGPoint(x: x + 3, y: 7), anchor: .leading)
                 }
@@ -278,9 +355,8 @@ struct Rulers: View {
             v = 0
             while v <= pixelSize.height + 0.5 {
                 let y = fit.minY + v / ppp
-                let isMajor = abs(v.truncatingRemainder(dividingBy: major)) < 0.001 || abs(v.truncatingRemainder(dividingBy: major) - major) < 0.001
-                ticks.move(to: CGPoint(x: thickness, y: y)); ticks.addLine(to: CGPoint(x: thickness - (isMajor ? 9 : 4), y: y))
-                if isMajor {
+                ticks.move(to: CGPoint(x: thickness, y: y)); ticks.addLine(to: CGPoint(x: thickness - (isMajor(v) ? 9 : 4), y: y))
+                if isMajor(v) {
                     var c = ctx
                     c.translateBy(x: 7, y: y + 3)
                     c.rotate(by: .degrees(-90))
@@ -289,25 +365,34 @@ struct Rulers: View {
                 v += minor
             }
             ctx.stroke(ticks, with: .color(Theme.line), lineWidth: 1)
-
-            // Image extent on the rulers.
             ctx.fill(Path(CGRect(x: fit.minX, y: thickness - 2, width: fit.width, height: 2)), with: .color(Theme.accent.opacity(0.6)))
             ctx.fill(Path(CGRect(x: thickness - 2, y: fit.minY, width: 2, height: fit.height)), with: .color(Theme.accent.opacity(0.6)))
-
-            if let c = cursor {
-                ctx.fill(Path(CGRect(x: c.x - 0.5, y: 0, width: 1, height: thickness)), with: .color(Theme.accent))
-                ctx.fill(Path(CGRect(x: 0, y: c.y - 0.5, width: thickness, height: 1)), with: .color(Theme.accent))
-            }
             ctx.fill(Path(CGRect(x: 0, y: 0, width: thickness, height: thickness)), with: .color(Theme.panel))
-            ctx.stroke(Path(CGRect(x: 0, y: thickness - 0.5, width: size.width, height: 0)), with: .color(Theme.line))
-            ctx.stroke(Path(CGRect(x: thickness - 0.5, y: 0, width: 0, height: size.height)), with: .color(Theme.line))
+            ctx.fill(Path(CGRect(x: 0, y: thickness - 1, width: size.width, height: 1)), with: .color(Theme.line))
+            ctx.fill(Path(CGRect(x: thickness - 1, y: 0, width: 1, height: size.height)), with: .color(Theme.line))
         }
         .allowsHitTesting(false)
     }
 
-    private func niceStep(_ minimum: CGFloat) -> CGFloat {
+    static func niceStep(_ minimum: CGFloat) -> CGFloat {
         let exp = pow(10, floor(log10(max(minimum, 1))))
         for m in [1.0, 2.0, 5.0, 10.0] where m * exp >= minimum { return m * exp }
         return 10 * exp
+    }
+}
+
+/// Cursor markers on the rulers — the only ruler part that changes on hover.
+private struct RulerCursor: View {
+    @ObservedObject var pointer: PointerModel
+    let fit: CGRect
+
+    var body: some View {
+        if let p = pointer.location, fit.contains(p) {
+            ZStack(alignment: .topLeading) {
+                Theme.accent.frame(width: 1, height: CanvasView.ruler).offset(x: p.x)
+                Theme.accent.frame(width: CanvasView.ruler, height: 1).offset(y: p.y)
+            }
+            .allowsHitTesting(false)
+        }
     }
 }

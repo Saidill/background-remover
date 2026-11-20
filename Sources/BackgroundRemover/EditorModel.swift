@@ -17,37 +17,67 @@ final class EditorModel: ObservableObject {
         var id: String { rawValue }
     }
 
+    /// State of the export sheet: one full-res render, then size estimates per quality preset.
+    struct ExportState {
+        var type: UTType
+        var preset: ExportQuality = .original
+        var encoded: [ExportQuality: Data] = [:]
+        var isRendering = true
+        var error: String?
+    }
+
     @Published var tool: Tool = .background {
         didSet { if tool == .watermark && !watermarkTouched { watermarkTouched = true; watermark.enabled = true } }
     }
 
     @Published private(set) var source: SourceImage?
+    /// Screen-resolution (proxy) images for the canvas.
     @Published private(set) var beforeImage: NSImage?
     @Published private(set) var afterImage: NSImage?
-    @Published private(set) var watermarkPreview: NSImage?
+    @Published private(set) var afterVersion = 0
+    /// Full-resolution upright images for the loupe; filled in once settings settle.
+    @Published private(set) var loupeBefore: CGImage?
+    @Published private(set) var loupeAfter: CGImage?
+    @Published private(set) var proxyBefore: CGImage?
+    @Published private(set) var proxyAfter: CGImage?
+    /// Watermark preview: a stamp (single layout, moved/rotated by SwiftUI) or a full layer (tiled).
+    @Published private(set) var watermarkStamp: (image: NSImage, size: CGSize)?
+    @Published private(set) var watermarkLayer: NSImage?
+
     @Published private(set) var isAnalyzing = false
     @Published private(set) var isRendering = false
     @Published var errorMessage: String?
     @Published var savedURL: URL?
+    @Published var export: ExportState?
 
     @Published var mode: BackgroundMode = .remove { didSet { if mode != oldValue { formatChoice = nil; refreshResult() } } }
     @Published var color: Color = .white { didSet { if mode == .color { refreshResult() } } }
-    @Published var crisp: Double = 2 { didSet { if crisp != oldValue { refreshResult(delay: 150) } } }
-    @Published var trim: Double = 0 { didSet { if trim != oldValue { refreshResult(delay: 150) } } }
-    @Published var watermark = WatermarkSettings() { didSet { if watermark != oldValue { refreshWatermark() } } }
+    @Published var crisp: Double = 2 { didSet { if crisp != oldValue { refreshResult() } } }
+    @Published var trim: Double = 0 { didSet { if trim != oldValue { refreshResult() } } }
+    @Published var watermark = WatermarkSettings() {
+        didSet {
+            var a = watermark, b = oldValue
+            a.x = 0; a.y = 0; b.x = 0; b.y = 0
+            if a != b { refreshWatermark() } // position-only changes need no re-render
+        }
+    }
     /// nil = automatic (original format, or PNG when transparency needs it).
     @Published var formatChoice: UTType?
 
-    private var session: EditSession?
+    private var proxy: EditSession?
+    private var full: EditSession?
     private var renderTask: Task<Void, Never>?
+    private var settleTask: Task<Void, Never>?
     private var watermarkTask: Task<Void, Never>?
+    private var exportTask: Task<Void, Never>?
+    private var exportImage: CGImage?
     private var loadToken = UUID()
     private var watermarkTouched = false
 
     var isBusy: Bool { isAnalyzing || isRendering }
 
     var needsAlpha: Bool {
-        mode == .remove || (mode == .keep && session.map { !$0.raw.opaque } ?? false)
+        mode == .remove || (mode == .keep && proxy.map { !$0.raw.opaque } ?? false)
     }
 
     var background: Background {
@@ -72,25 +102,29 @@ final class EditorModel: ObservableObject {
     }
 
     func open(_ url: URL) {
-        renderTask?.cancel()
+        renderTask?.cancel(); settleTask?.cancel()
         let token = UUID()
         loadToken = token
-        session = nil // release the previous image's buffers right away
-        afterImage = nil
-        savedURL = nil
-        errorMessage = nil
-        formatChoice = nil
+        proxy = nil; full = nil // release the previous image's buffers right away
+        afterImage = nil; loupeAfter = nil; loupeBefore = nil; proxyAfter = nil
+        savedURL = nil; errorMessage = nil; formatChoice = nil
         Task {
             do {
-                let (s, before) = try await Task.detached(priority: .userInitiated) {
+                let (src, p, isFull, before) = try await Task.detached(priority: .userInitiated) {
                     let src = try SourceImage.load(from: url)
-                    let s = try EditSession(source: src)
-                    return (s, Compositor.displayImage(src.cgImage, orientation: src.orientation))
+                    let small = src.proxy()
+                    let p = try EditSession(source: small)
+                    return (src, p, small.cgImage === src.cgImage,
+                            Compositor.displayImage(small.cgImage, orientation: small.orientation))
                 }.value
                 guard token == loadToken else { return }
-                session = s
-                source = s.source
-                beforeImage = NSImage(display: before)
+                proxy = p
+                full = isFull ? p : nil
+                withAnimation(Theme.Motion.standard) {
+                    source = src
+                    beforeImage = NSImage(display: before)
+                    proxyBefore = before
+                }
                 refreshResult()
                 refreshWatermark()
             } catch {
@@ -102,28 +136,30 @@ final class EditorModel: ObservableObject {
 
     // MARK: Rendering
 
-    /// Re-renders the background result (without watermark — that's previewed as a cheap overlay).
-    private func refreshResult(delay: Int = 0) {
-        guard let session else { return }
-        renderTask?.cancel()
+    /// Re-renders the background result on the proxy (fast), then the full-res loupe image once idle.
+    private func refreshResult() {
+        guard let proxy else { return }
+        renderTask?.cancel(); settleTask?.cancel()
+        loupeAfter = nil
         if mode == .keep {
-            afterImage = beforeImage
-            isRendering = false
+            setAfter(proxyBefore)
+            scheduleSettle()
             return
         }
         let background = self.background, crisp = self.crisp, trim = self.trim
-        let needsMatte = !session.hasMatte
+        let needsMatte = !proxy.hasMatte
         if needsMatte { isAnalyzing = true } else { isRendering = true }
         renderTask = Task {
-            if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+            try? await Task.sleep(for: .milliseconds(16)) // coalesce slider ticks
             guard !Task.isCancelled else { return }
             do {
                 let result = try await Task.detached(priority: .userInitiated) { () -> CGImage in
-                    let cg = try session.render(background: background, crisp: crisp, trim: trim, watermark: nil)
-                    return Compositor.displayImage(cg, orientation: session.source.orientation)
+                    let cg = try proxy.render(background: background, crisp: crisp, trim: trim, watermark: nil)
+                    return Compositor.displayImage(cg, orientation: proxy.source.orientation)
                 }.value
                 guard !Task.isCancelled else { return }
-                afterImage = NSImage(display: result)
+                setAfter(result)
+                scheduleSettle()
             } catch {
                 guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription
@@ -134,16 +170,69 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    private func setAfter(_ cg: CGImage?) {
+        withAnimation(.easeOut(duration: 0.2)) {
+            proxyAfter = cg
+            afterImage = cg.map { NSImage(display: $0) }
+            afterVersion += 1
+        }
+    }
+
+    /// After ~0.7 s without changes, render true full-resolution pixels for the loupe.
+    private func scheduleSettle() {
+        guard let source else { return }
+        let background = self.background, crisp = self.crisp, trim = self.trim, keep = mode == .keep
+        let haveBefore = loupeBefore != nil
+        settleTask = Task {
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled else { return }
+            let session = try? await fullSession()
+            guard let session, !Task.isCancelled else { return }
+            let (before, after) = await Task.detached(priority: .utility) { () -> (CGImage?, CGImage?) in
+                let before = haveBefore ? nil : Compositor.displayImage(source.cgImage, orientation: source.orientation)
+                if keep { return (before, nil) }
+                let cg = try? session.render(background: background, crisp: crisp, trim: trim, watermark: nil)
+                return (before, cg.map { Compositor.displayImage($0, orientation: source.orientation) })
+            }.value
+            guard !Task.isCancelled else { return }
+            if let before { loupeBefore = before }
+            loupeAfter = keep ? loupeBefore : after
+        }
+    }
+
+    private func fullSession() async throws -> EditSession {
+        if let full { return full }
+        guard let source else { throw ImageError.cannotRead }
+        let token = loadToken
+        let s = try await Task.detached(priority: .userInitiated) { try EditSession(source: source) }.value
+        guard token == loadToken else { throw CancellationError() }
+        full = s
+        return s
+    }
+
     private func refreshWatermark() {
         guard let source else { return }
         watermarkTask?.cancel()
         let s = watermark, size = source.uprightSize
         watermarkTask = Task {
-            let cg = await Task.detached(priority: .userInitiated) {
-                WatermarkRenderer.preview(s, uprightSize: size)
+            let result = await Task.detached(priority: .userInitiated) { () -> (CGImage, CGSize)? in
+                switch s.layout {
+                case .single:
+                    // ~2 screen pixels per displayed point at typical canvas sizes.
+                    let k = min(1, 2400 / max(size.width, size.height))
+                    return WatermarkRenderer.stamp(s, imageSize: size, pixelsPerImagePixel: k)
+                case .tiled:
+                    return WatermarkRenderer.preview(s, uprightSize: size).map { ($0, size) }
+                }
             }.value
             guard !Task.isCancelled else { return }
-            watermarkPreview = cg.map { NSImage(display: $0) }
+            if s.layout == .single {
+                watermarkStamp = result.map { (NSImage(display: $0.0), $0.1) }
+                watermarkLayer = nil
+            } else {
+                watermarkLayer = result.map { NSImage(display: $0.0) }
+                watermarkStamp = nil
+            }
         }
     }
 
@@ -166,29 +255,90 @@ final class EditorModel: ObservableObject {
 
     // MARK: Export
 
-    func save() {
-        guard let session, let type = outputType else { return }
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [type]
-        panel.directoryURL = session.source.url.deletingLastPathComponent()
-        let base = session.source.url.deletingPathExtension().lastPathComponent
-        panel.nameFieldStringValue = "\(base)-edited.\(type.preferredFilenameExtension ?? "png")"
-        guard panel.runModal() == .OK, let dest = panel.url else { return }
-
+    /// Opens the export sheet and starts the full-resolution render + size estimates.
+    func beginExport() {
+        guard let type = outputType else { return }
+        export = ExportState(type: type)
+        exportImage = nil
         let background = self.background, crisp = self.crisp, trim = self.trim
         let wm: WatermarkSettings? = watermark.isVisible ? watermark : nil
-        isRendering = true
-        Task {
+        exportTask?.cancel()
+        exportTask = Task {
             do {
-                try await Task.detached(priority: .userInitiated) {
-                    let cg = try session.render(background: background, crisp: crisp, trim: trim, watermark: wm)
-                    try ImageWriter.write(cg, to: dest, type: type, source: session.source)
+                let session = try await fullSession()
+                let cg = try await Task.detached(priority: .userInitiated) {
+                    try session.render(background: background, crisp: crisp, trim: trim, watermark: wm)
                 }.value
-                savedURL = dest
+                guard !Task.isCancelled else { return }
+                exportImage = cg
+                await estimate()
+            } catch is CancellationError {
             } catch {
-                errorMessage = error.localizedDescription
+                export?.error = error.localizedDescription
+                export?.isRendering = false
             }
-            isRendering = false
+        }
+    }
+
+    func setExportType(_ type: UTType) {
+        guard export?.type != type else { return }
+        export?.type = type
+        export?.encoded = [:]
+        exportTask?.cancel()
+        exportTask = Task { await estimate() }
+    }
+
+    /// Encodes each preset in memory (fast ones first) so the sheet can show real file sizes.
+    private func estimate() async {
+        guard let cg = exportImage, let source, let type = export?.type else { return }
+        export?.isRendering = true
+        guard ImageWriter.isLossy(type) else {
+            let data = await Task.detached(priority: .userInitiated) {
+                try? ImageWriter.encode(cg, type: type, quality: nil, source: source)
+            }.value
+            guard !Task.isCancelled, export?.type == type else { return }
+            if let data { export?.encoded[.original] = data }
+            export?.isRendering = false
+            return
+        }
+        // Original first (finds the matching quality), then High/Low relative to it.
+        let match = await Task.detached(priority: .userInitiated) {
+            try? ImageWriter.encodeMatchingSize(cg, type: type, target: source.fileSize, source: source)
+        }.value
+        guard !Task.isCancelled, export?.type == type, let match else { export?.isRendering = false; return }
+        export?.encoded[.original] = match.data
+        for preset in [ExportQuality.high, .low] {
+            let data = await Task.detached(priority: .userInitiated) {
+                try? ImageWriter.encode(cg, type: type, quality: preset.quality(matching: match.quality), source: source)
+            }.value
+            guard !Task.isCancelled, export?.type == type else { return }
+            if let data { export?.encoded[preset] = data }
+        }
+        export?.isRendering = false
+    }
+
+    func cancelExport() {
+        exportTask?.cancel()
+        export = nil
+        exportImage = nil
+    }
+
+    func saveExport() {
+        guard let state = export, let source else { return }
+        let preset = ImageWriter.isLossy(state.type) ? state.preset : .original
+        guard let data = state.encoded[preset] else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [state.type]
+        panel.directoryURL = source.url.deletingLastPathComponent()
+        let base = source.url.deletingPathExtension().lastPathComponent
+        panel.nameFieldStringValue = "\(base)-edited.\(state.type.preferredFilenameExtension ?? "png")"
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        do {
+            try data.write(to: dest, options: .atomic)
+            savedURL = dest
+            cancelExport()
+        } catch {
+            export?.error = error.localizedDescription
         }
     }
 }

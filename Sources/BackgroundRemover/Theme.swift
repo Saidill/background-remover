@@ -14,6 +14,12 @@ enum Theme {
     static let checkA = Color(hex: 0x1A2D55)
     static let checkB = Color(hex: 0x223A6B)
 
+    /// Motion tokens — every animation in the app uses one of these.
+    enum Motion {
+        static let quick = Animation.snappy(duration: 0.18)
+        static let standard = Animation.smooth(duration: 0.28)
+    }
+
     static func label(_ size: CGFloat = 10) -> Font { .system(size: size, weight: .heavy) }
     static func mono(_ size: CGFloat = 11, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .monospaced)
@@ -46,25 +52,43 @@ struct SectionHeader: View {
 struct SegmentedBar<T: Hashable>: View {
     let options: [(T, String)]
     @Binding var selection: T
+    @Namespace private var ns
 
     var body: some View {
         HStack(spacing: 0) {
             ForEach(Array(options.enumerated()), id: \.offset) { i, opt in
                 let selected = opt.0 == selection
-                Button { selection = opt.0 } label: {
+                Button { withAnimation(Theme.Motion.quick) { selection = opt.0 } } label: {
                     Text(opt.1.uppercased())
                         .font(.system(size: 10, weight: .bold)).tracking(1)
                         .frame(maxWidth: .infinity).frame(height: 28)
                         .foregroundStyle(selected ? Color.white : Theme.sky)
-                        .background(selected ? Theme.accent : Color.clear)
+                        .background {
+                            if selected { Theme.accent.matchedGeometryEffect(id: "sel", in: ns) }
+                        }
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .hoverHighlight()
                 if i < options.count - 1 { Rectangle().fill(Theme.line).frame(width: 1, height: 28) }
             }
         }
         .overlay(Rectangle().strokeBorder(Theme.line))
     }
+}
+
+/// Subtle raised background on hover.
+struct HoverHighlight: ViewModifier {
+    @State private var hovering = false
+    func body(content: Content) -> some View {
+        content
+            .background(hovering ? Theme.raised.opacity(0.7) : .clear)
+            .onHover { h in withAnimation(Theme.Motion.quick) { hovering = h } }
+    }
+}
+
+extension View {
+    func hoverHighlight() -> some View { modifier(HoverHighlight()) }
 }
 
 /// Thin track, square handle, monospaced value readout.
@@ -115,6 +139,8 @@ struct OutlineButtonStyle: ButtonStyle {
             .background(active ? Theme.accent : (configuration.isPressed ? Theme.raised : Color.clear))
             .overlay(Rectangle().strokeBorder(active ? Theme.accent : Theme.line))
             .contentShape(Rectangle())
+            .hoverHighlight()
+            .animation(Theme.Motion.quick, value: active)
     }
 }
 
