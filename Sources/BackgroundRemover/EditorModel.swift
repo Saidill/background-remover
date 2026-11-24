@@ -149,6 +149,7 @@ final class EditorModel: ObservableObject {
         renderTask?.cancel(); settleTask?.cancel()
         loupeAfter = nil
         if effectiveMode == .keep {
+            isAnalyzing = false; isRendering = false // a cancelled in-flight render won't reset these
             setAfter(proxyBefore)
             scheduleSettle()
             return
