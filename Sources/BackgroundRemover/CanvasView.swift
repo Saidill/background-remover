@@ -24,7 +24,7 @@ struct CanvasView: View {
 
     static let ruler: CGFloat = 22
     private var watermarkTool: Bool { model.tool == .watermark }
-    private var showsSplit: Bool { !watermarkTool && model.afterImage != nil && model.mode != .keep }
+    private var showsSplit: Bool { !watermarkTool && model.afterImage != nil && model.effectiveMode != .keep }
 
     var body: some View {
         GeometryReader { geo in
@@ -81,7 +81,7 @@ struct CanvasView: View {
 
     private func imageStack(fit: CGRect) -> some View {
         ZStack(alignment: .topLeading) {
-            if model.mode == .remove { Checkerboard().transition(.opacity) }
+            if model.effectiveMode == .remove { Checkerboard().transition(.opacity) }
             if let after = model.afterImage {
                 Image(nsImage: after).resizable().interpolation(.medium)
                     .id(model.afterVersion)
@@ -103,7 +103,7 @@ struct CanvasView: View {
         .clipped()
         .overlay(Rectangle().strokeBorder(Theme.line))
         .offset(x: fit.minX, y: fit.minY)
-        .animation(Theme.Motion.standard, value: model.mode)
+        .animation(Theme.Motion.standard, value: model.effectiveMode)
         .animation(Theme.Motion.standard, value: model.isAnalyzing)
     }
 
@@ -244,7 +244,7 @@ private struct LoupeView: View {
 
         return VStack(spacing: 0) {
             ZStack(alignment: .topLeading) {
-                if model.mode == .remove && !onBefore { Checkerboard() } else { Theme.ink }
+                if model.effectiveMode == .remove && !onBefore { Checkerboard() } else { Theme.ink }
                 if let cropped {
                     Image(decorative: cropped, scale: 1).resizable().interpolation(.none)
                         .frame(width: visible.width * pointsPerPixel, height: visible.height * pointsPerPixel)

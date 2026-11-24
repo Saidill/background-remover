@@ -27,8 +27,15 @@ final class EditorModel: ObservableObject {
     }
 
     @Published var tool: Tool = .background {
-        didSet { if tool == .watermark && !watermarkTouched { watermarkTouched = true; watermark.enabled = true } }
+        didSet {
+            if tool == .watermark && !watermarkTouched { watermarkTouched = true; watermark.enabled = true }
+            if tool != oldValue { formatChoice = nil; refreshResult() }
+        }
     }
+
+    /// The Watermark tool always works on the original image (background untouched);
+    /// background removal/recolor only applies in the Background tool.
+    var effectiveMode: BackgroundMode { tool == .watermark ? .keep : mode }
 
     @Published private(set) var source: SourceImage?
     /// Screen-resolution (proxy) images for the canvas.
@@ -77,11 +84,11 @@ final class EditorModel: ObservableObject {
     var isBusy: Bool { isAnalyzing || isRendering }
 
     var needsAlpha: Bool {
-        mode == .remove || (mode == .keep && proxy.map { !$0.raw.opaque } ?? false)
+        effectiveMode == .remove || (effectiveMode == .keep && proxy.map { !$0.raw.opaque } ?? false)
     }
 
     var background: Background {
-        switch mode {
+        switch effectiveMode {
         case .keep: return .keep
         case .remove: return .transparent
         case .color: return .color((NSColor(color).usingColorSpace(.sRGB) ?? .white).cgColor)
@@ -141,7 +148,7 @@ final class EditorModel: ObservableObject {
         guard let proxy else { return }
         renderTask?.cancel(); settleTask?.cancel()
         loupeAfter = nil
-        if mode == .keep {
+        if effectiveMode == .keep {
             setAfter(proxyBefore)
             scheduleSettle()
             return
@@ -181,7 +188,7 @@ final class EditorModel: ObservableObject {
     /// After ~0.7 s without changes, render true full-resolution pixels for the loupe.
     private func scheduleSettle() {
         guard let source else { return }
-        let background = self.background, crisp = self.crisp, trim = self.trim, keep = mode == .keep
+        let background = self.background, crisp = self.crisp, trim = self.trim, keep = effectiveMode == .keep
         let haveBefore = loupeBefore != nil
         settleTask = Task {
             try? await Task.sleep(for: .milliseconds(700))
