@@ -232,8 +232,124 @@ func runSignCLI(_ args: [String]) -> Int32 {
     }
 }
 
+/// Headless PDF tools: BackgroundRemover <tool> <input.pdf> <output.pdf> [options]
+///   --organize   --order 3,1-2 [--rotate 90]           pages to keep, in order; rotation for all of them
+///   --split      [--every N | --ranges "1-3,4-" | --extract "1,5"]   several parts → name-01.pdf, name-02.pdf …
+///   --compress   [--level light|recommended|extreme]
+///   --protect    --password PW [--no-print] [--no-copy]
+///   --unlock     [--password PW]
+///   --number     [--position bottom|bottom-right|top-left|…] [--format plain|slash|page-of] [--start N]
+///                [--size pt] [--pages 2-]
+///   --stamp      --text TEXT [--tile] [--opacity 0-1] [--rotation deg] [--size %] [--pages 1-3]
+let pdfToolFlags = ["--organize", "--split", "--compress", "--protect", "--unlock", "--number", "--stamp"]
+
+func runPDFToolCLI(_ args: [String]) -> Int32 {
+    guard args.count >= 3 else {
+        print("usage: BackgroundRemover \(pdfToolFlags.joined(separator: "|")) <input.pdf> <output.pdf> [options]")
+        return 2
+    }
+    let tool = args[0], input = URL(fileURLWithPath: args[1]), output = URL(fileURLWithPath: args[2])
+    var opts: [String: String] = [:], flags: Set<String> = []
+    let valued: Set<String> = ["--order", "--rotate", "--every", "--ranges", "--extract", "--level", "--password",
+                               "--position", "--format", "--start", "--size", "--pages", "--text", "--opacity",
+                               "--rotation"]
+    var rest = args.dropFirst(3).makeIterator()
+    while let arg = rest.next() {
+        if valued.contains(arg) {
+            guard let v = rest.next() else { print("error: \(arg) needs a value"); return 2 }
+            opts[arg] = v
+        } else if ["--tile", "--no-print", "--no-copy"].contains(arg) {
+            flags.insert(arg)
+        } else {
+            print("unknown option \(arg)"); return 2
+        }
+    }
+    do {
+        let data = try Data(contentsOf: input)
+        let count = PDFTools.pageCount(data)
+        func pages(_ key: String) throws -> [Int]? {
+            guard let text = opts[key] else { return nil }
+            guard let p = parsePageRange(text, pageCount: count) else { throw CLIError("invalid page range \"\(text)\"") }
+            return p
+        }
+        var outputs: [Data]
+        switch tool {
+        case "--organize":
+            let rotation = Int(opts["--rotate"] ?? "0") ?? 0
+            let order = try pages("--order") ?? Array(0..<count)
+            outputs = [try PDFTools.organize(data, pages: order.map { PageEdit(source: $0, rotation: rotation) })]
+        case "--split":
+            let groups: [[Int]]?
+            if let n = opts["--every"] { groups = PDFTools.splitGroups(.everyN, pageCount: count, n: Int(n) ?? 0) }
+            else if let r = opts["--ranges"] { groups = PDFTools.splitGroups(.ranges, pageCount: count, text: r) }
+            else if let e = opts["--extract"] { groups = PDFTools.splitGroups(.extract, pageCount: count, text: e) }
+            else { groups = PDFTools.splitGroups(.everyPage, pageCount: count) }
+            guard let groups else { throw CLIError("invalid split option") }
+            outputs = try PDFTools.split(data, groups: groups)
+        case "--compress":
+            let name = (opts["--level"] ?? "recommended").lowercased()
+            guard let level = CompressLevel.allCases.first(where: { $0.rawValue.lowercased() == name })
+            else { throw CLIError("unknown level \(name) (light, recommended, extreme)") }
+            outputs = [try PDFTools.compress(data, level: level)]
+        case "--protect":
+            outputs = [try PDFTools.protect(data, password: opts["--password"] ?? "",
+                                            allowPrinting: !flags.contains("--no-print"),
+                                            allowCopying: !flags.contains("--no-copy"))]
+        case "--unlock":
+            outputs = [try PDFTools.unlock(data, password: opts["--password"])]
+        case "--number":
+            var style = PageNumberStyle()
+            if let p = opts["--position"] {
+                guard let pos = NumberPosition.allCases.first(where: { $0.cliName == p })
+                else { throw CLIError("unknown position \(p)") }
+                style.position = pos
+            }
+            switch opts["--format"] ?? "plain" {
+            case "plain": style.format = .plain
+            case "slash": style.format = .slash
+            case "page-of": style.format = .pageOf
+            case let f: throw CLIError("unknown format \(f) (plain, slash, page-of)")
+            }
+            style.startAt = Int(opts["--start"] ?? "") ?? style.startAt
+            style.fontSize = CGFloat(Double(opts["--size"] ?? "") ?? Double(style.fontSize))
+            outputs = [try PDFTools.addPageNumbers(data, style: style, pages: try pages("--pages"))]
+        case "--stamp":
+            var wm = WatermarkSettings()
+            wm.text = opts["--text"] ?? ""
+            if flags.contains("--tile") { wm.layout = .tiled }
+            wm.opacity = Double(opts["--opacity"] ?? "") ?? 0.25
+            wm.rotation = Double(opts["--rotation"] ?? "") ?? 45
+            wm.sizePercent = Double(opts["--size"] ?? "") ?? 9
+            wm.red = 0.55; wm.green = 0.55; wm.blue = 0.55
+            outputs = [try PDFTools.addWatermark(data, settings: wm, pages: try pages("--pages"))]
+        default:
+            print("unknown tool \(tool)"); return 2
+        }
+        let stem = output.deletingPathExtension()
+        for (i, out) in outputs.enumerated() {
+            let target = outputs.count == 1 ? output
+                : stem.deletingLastPathComponent()
+                    .appendingPathComponent(stem.lastPathComponent + String(format: "-%02d", i + 1))
+                    .appendingPathExtension("pdf")
+            try out.write(to: target, options: .atomic)
+            print("saved \(target.path) (\(PDFTools.pageCount(out)) pages, \(out.count) bytes)")
+        }
+        return 0
+    } catch {
+        print("error: \(error.localizedDescription)")
+        return 1
+    }
+}
+
+struct CLIError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
 let arguments = Array(CommandLine.arguments.dropFirst())
-if arguments.first == "--process" {
+if let first = arguments.first, pdfToolFlags.contains(first) {
+    exit(runPDFToolCLI(arguments))
+} else if arguments.first == "--process" {
     exit(runCLI(arguments))
 } else if arguments.first == "--merge" {
     exit(runMergeCLI(arguments))

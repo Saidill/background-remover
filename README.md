@@ -59,6 +59,23 @@ Drop an image (or **Open** ⌘O), then **Export** (⌘S).
   selectable text. **Flatten** (default) makes the signature part of the page; this also flattens form fields.
   **Editable** adds it as a stamp annotation that other PDF apps can still move.
 
+**PDF Tools** (top bar, ⇧⌘T): one sheet with seven page tools. Drop a PDF, pick a tool on the left, then save.
+Every tool keeps page content as it is (text stays real, selectable text; nothing is rasterized).
+- **Organize**: click pages to select them, drag to reorder, rotate left/right, delete, reverse. Bookmarks and links
+  follow their pages.
+- **Split**: every page, every N pages, custom ranges (`1-3, 4-8, 9-`: one file per range), or extract selected pages
+  into one file. Several parts are saved as `name-01.pdf`, `name-02.pdf`, …
+- **Compress**: Light (200 DPI), Recommended (144 DPI) or Extreme (96 DPI). The real output size of each level is
+  measured before saving. Only images are re-encoded (JPEG); if a file can't get smaller it is saved unchanged.
+- **Page numbers**: six positions, `1` / `1 / N` / `Page 1 of N`, start number, size, margin and color. A page range
+  such as `2-` skips the cover (numbering then starts on page 2). Numbers sit at the visible edge of rotated pages too.
+- **Watermark**: vector text stamped on chosen pages: single or tiled, size, opacity, rotation and color, with a live
+  preview on every page.
+- **Protect**: open password, plus optional no-printing / no-copying restrictions (locked with a separate random owner
+  key). PDFKit writes standard 128-bit RC4 encryption: fine for casual privacy, not for highly sensitive data.
+- **Unlock**: removes the password and restrictions (you need the password for files that ask for one). After unlocking,
+  the other tools work on the open copy. Merge, Convert and Sign reject locked PDFs, so unlock those here first.
+
 ## How the edges stay sharp
 Vision's mask is only about 512 px, so it is refined at full resolution with a guided filter (snaps to
 real image edges) and Blur-Fusion foreground estimation (removes old-background color bleed).
@@ -80,7 +97,21 @@ $B --convert doc.pdf page.jpg --dpi 300                       # → page-01.jpg,
 $B --convert doc.pdf doc.docx                                 # Word, exact layout
 $B --convert doc.pdf doc.docx --text --pages 1-3              # Word, editable text (OCR for scans)
 $B --sign contract.pdf signed.pdf sig.png --page 2 --at 360,90 --width 150   # points from bottom-left
+$B --organize doc.pdf out.pdf --order 3,1-2 --rotate 90         # keep pages 3,1,2 in that order, rotated
+$B --split doc.pdf part.pdf --ranges "1-3,4-"                   # → part-01.pdf, part-02.pdf (or --every N, --extract 2,5)
+$B --compress doc.pdf small.pdf --level extreme                 # light | recommended | extreme
+$B --protect doc.pdf locked.pdf --password s3cret --no-copy     # --no-print too
+$B --unlock locked.pdf open.pdf --password s3cret
+$B --number doc.pdf numbered.pdf --format page-of --position bottom-right --pages 2-
+$B --stamp doc.pdf draft.pdf --text "DRAFT" --tile --opacity 0.2
 ```
+
+## Tests
+```bash
+./scripts/test.sh                       # all unit tests (Swift Testing, no Xcode needed)
+./scripts/test.sh --filter Compress     # one suite
+```
+PDF tool tests build their own PDFs in memory (`Tests/BackgroundRemoverTests/Fixtures.swift`).
 
 Building without Xcode: the macOS 27 Command Line Tools don't include SwiftUI's macro plugin, so
 `build-app.sh` builds against the newest installed macOS 26 SDK instead.

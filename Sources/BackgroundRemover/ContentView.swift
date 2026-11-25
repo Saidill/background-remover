@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var showMerge = false
     @State private var showConvert = false
     @State private var showSign = false
+    @State private var showTools = false
     @StateObject private var pointer = PointerModel()
     @Namespace private var railNS
 
@@ -50,6 +51,7 @@ struct ContentView: View {
         .sheet(isPresented: $showMerge) { MergeSheet() }
         .sheet(isPresented: $showConvert) { ConvertSheet() }
         .sheet(isPresented: $showSign) { SignSheet() }
+        .sheet(isPresented: $showTools) { PDFToolsSheet() }
     }
 
     // MARK: Top bar
@@ -75,6 +77,10 @@ struct ContentView: View {
             Button("SIGN PDF") { showSign = true }
                 .buttonStyle(OutlineButtonStyle())
                 .keyboardShortcut("g", modifiers: [.command, .shift])
+            Button("PDF TOOLS") { showTools = true }
+                .buttonStyle(OutlineButtonStyle())
+                .keyboardShortcut("t", modifiers: [.command, .shift])
+                .help("Organize, split, compress, number, watermark, protect or unlock a PDF")
             Button("OPEN") { model.chooseFile() }
                 .buttonStyle(OutlineButtonStyle())
                 .keyboardShortcut("o")

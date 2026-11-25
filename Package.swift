@@ -9,6 +9,12 @@ let package = Package(
             name: "BackgroundRemover",
             path: "Sources/BackgroundRemover",
             swiftSettings: [.swiftLanguageMode(.v5)]
-        )
+        ),
+        .testTarget(
+            name: "BackgroundRemoverTests",
+            dependencies: ["BackgroundRemover"],
+            path: "Tests/BackgroundRemoverTests",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
     ]
 )
