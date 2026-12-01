@@ -76,6 +76,29 @@ struct PDFToolsModelTests {
         #expect(m.splitGroups == [[0], [1, 2]])
     }
 
+    @Test func compressRequestFollowsMode() throws {
+        let m = try model(with: Fixture.pdf(pages: 1))
+        #expect(m.compressRequest == .level(.recommended))
+
+        m.compressMode = .target
+        m.sizeLimitText = "500 KB"
+        m.grayscale = true
+        #expect(m.compressRequest == .target(bytes: 512_000, allowPageImages: true, grayscale: true))
+        m.allowPageImages = false // grayscale only applies to page images
+        #expect(m.compressRequest == .target(bytes: 512_000, allowPageImages: false, grayscale: false))
+        m.sizeLimitText = "lots"
+        #expect(m.compressRequest == nil)
+        #expect(!m.canRun(.compress))
+
+        m.compressMode = .custom
+        m.custom = CompressSettings(method: .images, dpi: 100, quality: 0.5, grayscale: true)
+        #expect(m.compressRequest == .custom(CompressSettings(method: .images, dpi: 100, quality: 0.5)))
+        m.custom.method = .pageImages
+        #expect(m.compressRequest == .custom(CompressSettings(method: .pageImages, dpi: 100, quality: 0.5,
+                                                              grayscale: true)))
+        #expect(m.canRun(.compress))
+    }
+
     @Test func previewOverlayDrawsInPagePoints() throws {
         // A white 100×200 px thumbnail of a 50×100 pt page: a 10 pt square at the origin covers 20 px.
         let ctx = CGContext(data: nil, width: 100, height: 200, bitsPerComponent: 8, bytesPerRow: 0,

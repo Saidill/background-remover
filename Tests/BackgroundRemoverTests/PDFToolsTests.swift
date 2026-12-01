@@ -94,6 +94,113 @@ struct CompressTests {
     }
 }
 
+@Suite("Reduce size")
+struct ReduceSizeTests {
+    @Test func parsesSizes() {
+        #expect(parseByteSize("500KB") == 512_000)
+        #expect(parseByteSize("1.5 MB") == 1_572_864)
+        #expect(parseByteSize("200k") == 204_800)
+        #expect(parseByteSize("2m") == 2_097_152)
+        #expect(parseByteSize("300") == 307_200) // plain number = KB
+        #expect(parseByteSize("") == nil)
+        #expect(parseByteSize("0") == nil)
+        #expect(parseByteSize("abc") == nil)
+    }
+
+    @Test func targetAboveSizeKeepsOriginal() throws {
+        let src = Fixture.pdf(pages: 1)
+        let r = try PDFTools.compress(src, fitting: src.count + 1, allowPageImages: true)
+        #expect(r.data == src)
+        #expect(r.settings == nil)
+        #expect(r.fits)
+    }
+
+    @Test func fitsTargetKeepingText() throws {
+        let src = Fixture.pdf(pages: 2, image: true)
+        let light = try PDFTools.compress(src, level: .low)
+        let target = light.count / 2 // needs more than Light, still reachable with text kept
+        let r = try PDFTools.compress(src, fitting: target, allowPageImages: false)
+        #expect(r.fits)
+        #expect(r.data.count <= target)
+        #expect(r.settings?.method == .images)
+        #expect(Fixture.markers(r.data) == [1, 2])
+    }
+
+    @Test func picksHighestQualityThatFits() throws {
+        let src = Fixture.pdf(pages: 1, image: true)
+        let target = try PDFTools.compress(src, settings: PDFTools.imageLadder[3]).count
+        let r = try PDFTools.compress(src, fitting: target, allowPageImages: false)
+        let chosen = try #require(r.settings)
+        // No better (earlier) step fits; the chosen step does.
+        let index = try #require(PDFTools.imageLadder.firstIndex(of: chosen))
+        #expect(index <= 3)
+        if index > 0 {
+            #expect(try PDFTools.compress(src, settings: PDFTools.imageLadder[index - 1]).count > target)
+        }
+    }
+
+    @Test func impossibleTargetReportsSmallest() throws {
+        let src = Fixture.pdf(pages: 2, image: true)
+        let r = try PDFTools.compress(src, fitting: 2_000, allowPageImages: false)
+        #expect(!r.fits)
+        #expect(r.data.count < src.count)
+        #expect(r.data.count > 2_000)
+    }
+
+    @Test func pageImagesWhenAllowed() throws {
+        let src = Fixture.pdf(pages: 2, vectors: 4000) // vector-heavy: re-encoding images can't help
+        let smallestWithText = try PDFTools.compress(src, settings: PDFTools.imageLadder.last!).count
+        let r = try PDFTools.compress(src, fitting: smallestWithText - 1, allowPageImages: true, grayscale: true)
+        #expect(r.fits)
+        #expect(r.settings?.method == .pageImages)
+        #expect(r.settings?.grayscale == true)
+        #expect(PDFTools.pageCount(r.data) == 2)
+    }
+
+    @Test func pageImagesKeepPageSizesAndUprightOrientation() throws {
+        let src = Fixture.rotating(Fixture.pdf(pages: 2, size: CGSize(width: 400, height: 600), image: true),
+                                 page: 1, by: 90)
+        let out = try PDFTools.compress(src, settings: CompressSettings(method: .pageImages, dpi: 72, quality: 0.5))
+        let doc = try #require(PDFDocument(data: out))
+        #expect(doc.page(at: 0)?.bounds(for: .mediaBox).size == CGSize(width: 400, height: 600))
+        // The rotated page becomes an upright landscape page with no rotation flag.
+        #expect(doc.page(at: 1)?.bounds(for: .mediaBox).size == CGSize(width: 600, height: 400))
+        #expect(doc.page(at: 1)?.rotation == 0)
+        #expect(Fixture.markers(out) == [nil, nil]) // pages are pictures now: no text layer
+    }
+
+    @Test func grayscalePagesHaveNoColor() throws {
+        let src = Fixture.pdf(pages: 1, image: true)
+        let out = try PDFTools.compress(src, settings: CompressSettings(method: .pageImages, dpi: 72, quality: 0.8,
+                                                                        grayscale: true))
+        let doc = try #require(PDFDocument(data: out))
+        let page = try #require(doc.documentRef?.page(at: 1))
+        let img = try #require(PageJob(page: page, rotation: 0, size: .original, orientation: .auto, margin: .none)
+            .thumbnail(scale: 0.5))
+        let ctx = CGContext(data: nil, width: img.width, height: img.height, bitsPerComponent: 8, bytesPerRow: img.width * 4,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: img.width, height: img.height))
+        let px = ctx.data!.assumingMemoryBound(to: UInt8.self)
+        var maxSpread = 0
+        for i in stride(from: 0, to: img.width * img.height * 4, by: 4) {
+            let r = Int(px[i]), g = Int(px[i + 1]), b = Int(px[i + 2])
+            maxSpread = max(maxSpread, max(r, g, b) - min(r, g, b))
+        }
+        #expect(maxSpread <= 3)
+    }
+
+    @Test func requestDispatch() throws {
+        let src = Fixture.pdf(pages: 1, image: true)
+        let level = try PDFTools.compress(src, .level(.recommended))
+        #expect(level.settings == CompressLevel.recommended.settings)
+        let custom = CompressSettings(dpi: 72, quality: 0.3)
+        #expect(try PDFTools.compress(src, .custom(custom)).settings == custom)
+        let text = Fixture.pdf(pages: 1)
+        #expect(try PDFTools.compress(text, .custom(custom)).settings == nil) // couldn't shrink: original kept
+    }
+}
+
 @Suite("Protect and unlock")
 struct ProtectTests {
     @Test func protectThenUnlock() throws {

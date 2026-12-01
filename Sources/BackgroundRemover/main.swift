@@ -235,7 +235,8 @@ func runSignCLI(_ args: [String]) -> Int32 {
 /// Headless PDF tools: BackgroundRemover <tool> <input.pdf> <output.pdf> [options]
 ///   --organize   --order 3,1-2 [--rotate 90]           pages to keep, in order; rotation for all of them
 ///   --split      [--every N | --ranges "1-3,4-" | --extract "1,5"]   several parts → name-01.pdf, name-02.pdf …
-///   --compress   [--level light|recommended|extreme]
+///   --compress   [--level light|recommended|extreme] | [--target 500KB [--no-page-images] [--gray]]
+///                | [--dpi N] [--quality 0-1] [--page-images [--gray]]
 ///   --protect    --password PW [--no-print] [--no-copy]
 ///   --unlock     [--password PW]
 ///   --number     [--position bottom|bottom-right|top-left|…] [--format plain|slash|page-of] [--start N]
@@ -252,13 +253,13 @@ func runPDFToolCLI(_ args: [String]) -> Int32 {
     var opts: [String: String] = [:], flags: Set<String> = []
     let valued: Set<String> = ["--order", "--rotate", "--every", "--ranges", "--extract", "--level", "--password",
                                "--position", "--format", "--start", "--size", "--pages", "--text", "--opacity",
-                               "--rotation"]
+                               "--rotation", "--target", "--dpi", "--quality"]
     var rest = args.dropFirst(3).makeIterator()
     while let arg = rest.next() {
         if valued.contains(arg) {
             guard let v = rest.next() else { print("error: \(arg) needs a value"); return 2 }
             opts[arg] = v
-        } else if ["--tile", "--no-print", "--no-copy"].contains(arg) {
+        } else if ["--tile", "--no-print", "--no-copy", "--page-images", "--no-page-images", "--gray"].contains(arg) {
             flags.insert(arg)
         } else {
             print("unknown option \(arg)"); return 2
@@ -287,10 +288,27 @@ func runPDFToolCLI(_ args: [String]) -> Int32 {
             guard let groups else { throw CLIError("invalid split option") }
             outputs = try PDFTools.split(data, groups: groups)
         case "--compress":
-            let name = (opts["--level"] ?? "recommended").lowercased()
-            guard let level = CompressLevel.allCases.first(where: { $0.rawValue.lowercased() == name })
-            else { throw CLIError("unknown level \(name) (light, recommended, extreme)") }
-            outputs = [try PDFTools.compress(data, level: level)]
+            let request: CompressRequest
+            if let t = opts["--target"] {
+                guard let bytes = parseByteSize(t) else { throw CLIError("invalid size \(t) (e.g. 500KB, 1.5MB)") }
+                request = .target(bytes: bytes, allowPageImages: !flags.contains("--no-page-images"),
+                                  grayscale: flags.contains("--gray"))
+            } else if opts["--dpi"] != nil || opts["--quality"] != nil || flags.contains("--page-images") {
+                var c = CompressSettings(method: flags.contains("--page-images") ? .pageImages : .images)
+                c.dpi = Int(opts["--dpi"] ?? "") ?? c.dpi
+                c.quality = Double(opts["--quality"] ?? "") ?? c.quality
+                c.grayscale = flags.contains("--gray") && c.method == .pageImages
+                request = .custom(c)
+            } else {
+                let name = (opts["--level"] ?? "recommended").lowercased()
+                guard let level = CompressLevel.allCases.first(where: { $0.rawValue.lowercased() == name })
+                else { throw CLIError("unknown level \(name) (light, recommended, extreme)") }
+                request = .level(level)
+            }
+            let result = try PDFTools.compress(data, request)
+            print(result.settings?.summary ?? "already small: kept unchanged")
+            if !result.fits { print("warning: can't get under the target; saving the smallest possible") }
+            outputs = [result.data]
         case "--protect":
             outputs = [try PDFTools.protect(data, password: opts["--password"] ?? "",
                                             allowPrinting: !flags.contains("--no-print"),

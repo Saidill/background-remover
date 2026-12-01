@@ -65,8 +65,15 @@ Every tool keeps page content as it is (text stays real, selectable text; nothin
   follow their pages.
 - **Split**: every page, every N pages, custom ranges (`1-3, 4-8, 9-`: one file per range), or extract selected pages
   into one file. Several parts are saved as `name-01.pdf`, `name-02.pdf`, …
-- **Compress**: Light (200 DPI), Recommended (144 DPI) or Extreme (96 DPI). The real output size of each level is
-  measured before saving. Only images are re-encoded (JPEG); if a file can't get smaller it is saved unchanged.
+- **Compress** (reduce file size), three modes. The real output size is measured before saving:
+  - **Preset**: Light (200 DPI), Recommended (144 DPI) or Extreme (96 DPI). Only images are re-encoded (JPEG); text
+    and vector art stay selectable. If a file can't get smaller it is saved unchanged.
+  - **Target size**: for upload forms with a limit (200 KB, 500 KB, 1 MB, 2 MB, 5 MB or any size you type). Picks the
+    highest quality that fits, keeping text first. If that isn't enough it can turn pages into images (optionally
+    grayscale). If even that can't fit, it says so and offers the smallest possible file.
+  - **Custom**: choose the method (*Keep text* or *Page images*), resolution (40–300 DPI), JPEG quality, and grayscale.
+    Page images are the strongest option for scans and graphics-heavy pages, but text is no longer selectable and
+    links and form fields are dropped.
 - **Page numbers**: six positions, `1` / `1 / N` / `Page 1 of N`, start number, size, margin and color. A page range
   such as `2-` skips the cover (numbering then starts on page 2). Numbers sit at the visible edge of rotated pages too.
 - **Watermark**: vector text stamped on chosen pages: single or tiled, size, opacity, rotation and color, with a live
@@ -100,6 +107,8 @@ $B --sign contract.pdf signed.pdf sig.png --page 2 --at 360,90 --width 150   # p
 $B --organize doc.pdf out.pdf --order 3,1-2 --rotate 90         # keep pages 3,1,2 in that order, rotated
 $B --split doc.pdf part.pdf --ranges "1-3,4-"                   # → part-01.pdf, part-02.pdf (or --every N, --extract 2,5)
 $B --compress doc.pdf small.pdf --level extreme                 # light | recommended | extreme
+$B --compress scan.pdf upload.pdf --target 500KB --gray         # best quality under 500 KB (--no-page-images keeps text)
+$B --compress scan.pdf small.pdf --page-images --dpi 96 --quality 0.5 --gray   # custom
 $B --protect doc.pdf locked.pdf --password s3cret --no-copy     # --no-print too
 $B --unlock locked.pdf open.pdf --password s3cret
 $B --number doc.pdf numbered.pdf --format page-of --position bottom-right --pages 2-

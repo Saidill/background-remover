@@ -2,6 +2,7 @@ import AppKit
 import CoreText
 import PDFKit
 import Quartz
+import UniformTypeIdentifiers
 
 // PDF page tools (organize, split, compress, protect, unlock, page numbers, watermark).
 // Every function takes the PDF's bytes and returns new bytes, so callers can run them off the main thread:
@@ -52,12 +53,11 @@ enum CompressLevel: String, CaseIterable, Identifiable, Sendable {
     case extreme = "Extreme"
     var id: String { rawValue }
 
-    /// JPEG quality, target image resolution (DPI) and longest image side (px).
-    var settings: (quality: Double, dpi: Int, maxPixels: Int) {
+    var settings: CompressSettings {
         switch self {
-        case .low: return (0.8, 200, 3000)
-        case .recommended: return (0.65, 144, 2400)
-        case .extreme: return (0.4, 96, 1200)
+        case .low: return CompressSettings(dpi: 200, quality: 0.8, maxPixels: 3000)
+        case .recommended: return CompressSettings(dpi: 144, quality: 0.65, maxPixels: 2400)
+        case .extreme: return CompressSettings(dpi: 96, quality: 0.4, maxPixels: 1200)
         }
     }
 
@@ -68,6 +68,68 @@ enum CompressLevel: String, CaseIterable, Identifiable, Sendable {
         case .extreme: return "Smallest file: 96 DPI, stronger JPEG. Photos look softer."
         }
     }
+}
+
+/// How to shrink a PDF.
+struct CompressSettings: Hashable, Sendable {
+    enum Method: String, CaseIterable, Identifiable, Sendable {
+        /// Re-encode the embedded images only. Text, fonts and vector art stay as they are.
+        case images = "Keep text"
+        /// Render each whole page to one JPEG. Strongest for scans and graphics-heavy pages,
+        /// but text is no longer selectable and links/form fields are dropped.
+        case pageImages = "Page images"
+        var id: String { rawValue }
+    }
+
+    var method = Method.images
+    var dpi = 144              // image resolution (images) or page resolution (pageImages)
+    var quality = 0.65         // JPEG quality 0…1
+    var maxPixels = 0          // longest image side for `.images`; 0 = no limit
+    var grayscale = false      // `.pageImages` only (the system gray filter makes image-mode files larger)
+
+    init(method: Method = .images, dpi: Int = 144, quality: Double = 0.65, maxPixels: Int = 0, grayscale: Bool = false) {
+        self.method = method
+        self.dpi = dpi
+        self.quality = quality
+        self.maxPixels = maxPixels
+        self.grayscale = grayscale
+    }
+
+    var summary: String {
+        let q = "\(Int((quality * 100).rounded()))% JPEG"
+        switch method {
+        case .images: return "\(dpi) DPI images · \(q) · text kept"
+        case .pageImages: return "\(dpi) DPI page images · \(q)\(grayscale ? " · gray" : "")"
+        }
+    }
+}
+
+/// What the Compress tool should do: a preset, the best quality that fits under a size, or custom settings.
+enum CompressRequest: Hashable, Sendable {
+    case level(CompressLevel)
+    /// Highest quality whose file is at most `bytes`. Tries keeping text first; page images only when allowed.
+    case target(bytes: Int, allowPageImages: Bool, grayscale: Bool)
+    case custom(CompressSettings)
+}
+
+struct CompressResult: Sendable {
+    let data: Data
+    /// The settings that produced `data`; nil when the original was kept (it was already small enough).
+    let settings: CompressSettings?
+    /// For a target: whether `data` is within it. Always true otherwise.
+    let fits: Bool
+}
+
+/// Parses "500KB", "1.5 MB", "200k", "2m" or a plain number of kilobytes. nil when invalid.
+func parseByteSize(_ text: String) -> Int? {
+    let t = text.trimmingCharacters(in: .whitespaces).lowercased().replacingOccurrences(of: " ", with: "")
+    let units: [(String, Double)] = [("mb", 1_048_576), ("m", 1_048_576), ("kb", 1024), ("k", 1024), ("b", 1)]
+    for (suffix, scale) in units where t.hasSuffix(suffix) {
+        guard let v = Double(t.dropLast(suffix.count)), v > 0 else { return nil }
+        return Int(v * scale)
+    }
+    guard let v = Double(t), v > 0 else { return nil }
+    return Int(v * 1024)
 }
 
 enum NumberPosition: String, CaseIterable, Identifiable, Sendable {
@@ -220,11 +282,84 @@ enum PDFTools {
 
     // MARK: Compress
 
-    /// Re-encodes images as JPEG at a lower resolution (Quartz filter). Text and vector art are untouched.
-    /// Returns the original bytes when the result wouldn't be smaller (e.g. a text-only PDF).
+    /// Preset compression. Returns the original bytes when the result wouldn't be smaller (e.g. a text-only PDF).
     static func compress(_ data: Data, level: CompressLevel) throws -> Data {
+        try compress(data, settings: level.settings)
+    }
+
+    /// Compresses with explicit settings; never returns something larger than the original.
+    static func compress(_ data: Data, settings: CompressSettings) throws -> Data {
+        let out = try compressed(data, settings)
+        return out.count < data.count ? out : data
+    }
+
+    static func compress(_ data: Data, _ request: CompressRequest) throws -> CompressResult {
+        switch request {
+        case .level(let level):
+            let out = try compress(data, level: level)
+            return CompressResult(data: out, settings: out == data ? nil : level.settings, fits: true)
+        case .custom(let settings):
+            let out = try compress(data, settings: settings)
+            return CompressResult(data: out, settings: out == data ? nil : settings, fits: true)
+        case .target(let bytes, let allowPageImages, let grayscale):
+            return try compress(data, fitting: bytes, allowPageImages: allowPageImages, grayscale: grayscale)
+        }
+    }
+
+    /// Quality steps from best to smallest, for fitting under a size.
+    static let imageLadder: [CompressSettings] = [
+        (220, 0.85), (200, 0.8), (170, 0.75), (144, 0.65), (120, 0.55), (100, 0.45),
+        (90, 0.4), (80, 0.35), (72, 0.3), (60, 0.25), (50, 0.2),
+    ].map { CompressSettings(method: .images, dpi: $0.0, quality: $0.1) }
+
+    static func pageLadder(grayscale: Bool) -> [CompressSettings] {
+        [(150, 0.7), (130, 0.6), (110, 0.5), (96, 0.45), (80, 0.4), (72, 0.35), (60, 0.3), (50, 0.25), (40, 0.2)]
+            .map { CompressSettings(method: .pageImages, dpi: $0.0, quality: $0.1, grayscale: grayscale) }
+    }
+
+    /// The highest-quality result that is at most `maxBytes`. Keeping text is tried first; whole-page images
+    /// only when allowed and needed. When nothing fits, returns the smallest result with `fits == false`.
+    static func compress(_ data: Data, fitting maxBytes: Int, allowPageImages: Bool,
+                         grayscale: Bool = false) throws -> CompressResult {
+        _ = try open(data)
+        if data.count <= maxBytes { return CompressResult(data: data, settings: nil, fits: true) }
+        var smallest: (Data, CompressSettings)?
+        func consider(_ out: Data, _ s: CompressSettings) {
+            if smallest == nil || out.count < smallest!.0.count { smallest = (out, s) }
+        }
+        // Sizes fall (almost) monotonically along a ladder, so binary-search the first step that fits.
+        func search(_ ladder: [CompressSettings]) throws -> (Data, CompressSettings)? {
+            var lo = 0, hi = ladder.count - 1
+            var best: (Data, CompressSettings)?
+            while lo <= hi {
+                let mid = (lo + hi) / 2
+                let out = try compressed(data, ladder[mid])
+                consider(out, ladder[mid])
+                if out.count <= maxBytes { best = (out, ladder[mid]); hi = mid - 1 } else { lo = mid + 1 }
+            }
+            return best
+        }
+        if let (out, s) = try search(imageLadder) { return CompressResult(data: out, settings: s, fits: true) }
+        if allowPageImages, let (out, s) = try search(pageLadder(grayscale: grayscale)) {
+            return CompressResult(data: out, settings: s, fits: true)
+        }
+        guard let (out, s) = smallest, out.count < data.count else {
+            return CompressResult(data: data, settings: nil, fits: false)
+        }
+        return CompressResult(data: out, settings: s, fits: false)
+    }
+
+    /// Raw compression (may be larger than the input).
+    private static func compressed(_ data: Data, _ s: CompressSettings) throws -> Data {
+        switch s.method {
+        case .images: return try reencodeImages(data, s)
+        case .pageImages: return try pageImages(data, s)
+        }
+    }
+
+    /// Re-encodes images as JPEG at a lower resolution (Quartz filter). Text and vector art are untouched.
+    private static func reencodeImages(_ data: Data, _ s: CompressSettings) throws -> Data {
         let doc = try open(data)
-        let s = level.settings
         let props: [String: Any] = [
             "Domains": ["Applications": true, "Printing": true],
             "FilterData": ["ColorSettings": ["ImageSettings": [
@@ -234,7 +369,7 @@ enum PDFTools {
                                        "ImageSizeMax": s.maxPixels, "ImageSizeMin": 0],
             ]]],
             "FilterType": 1,
-            "Name": "Cutout \(level.rawValue)",
+            "Name": "Cutout compress",
         ]
         guard let filter = QuartzFilter(properties: props) else { throw PDFToolError.writeFailed }
         // PDFKit applies a Quartz filter only when writing to a file.
@@ -243,7 +378,58 @@ enum PDFTools {
         guard doc.write(to: tmp, withOptions: [PDFDocumentWriteOption(rawValue: "QuartzFilter"): filter]),
               let out = try? Data(contentsOf: tmp), PDFDocument(data: out)?.pageCount == doc.pageCount
         else { throw PDFToolError.writeFailed }
-        return out.count < data.count ? out : data
+        return out
+    }
+
+    /// Renders every page (upright, white background) to one JPEG and makes a new PDF of those pages,
+    /// each the same size in points as the page it replaces.
+    private static func pageImages(_ data: Data, _ s: CompressSettings) throws -> Data {
+        let doc = try open(data)
+        guard let cg = doc.documentRef, cg.numberOfPages > 0 else { throw PDFToolError.noPages }
+        let out = NSMutableData()
+        var first = CGRect.zero
+        guard let consumer = CGDataConsumer(data: out),
+              let ctx = CGContext(consumer: consumer, mediaBox: &first,
+                                  [kCGPDFContextCreator: "Cutout"] as CFDictionary)
+        else { throw PDFToolError.writeFailed }
+        let space = s.grayscale ? CGColorSpace(name: CGColorSpace.genericGrayGamma2_2)!
+                                : CGColorSpace(name: CGColorSpace.sRGB)!
+        for n in 1...cg.numberOfPages {
+            guard let page = cg.page(at: n) else { throw PDFToolError.writeFailed }
+            let job = PageJob(page: page, rotation: 0, size: .original, orientation: .auto, margin: .none)
+            let size = job.pageSize
+            let scale = CGFloat(s.dpi) / 72
+            let w = max(1, Int((size.width * scale).rounded())), h = max(1, Int((size.height * scale).rounded()))
+            guard let bitmap = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                         space: space,
+                                         bitmapInfo: (s.grayscale ? CGImageAlphaInfo.none : .noneSkipLast).rawValue)
+            else { throw PDFToolError.writeFailed }
+            bitmap.setFillColor(CGColor(gray: 1, alpha: 1))
+            bitmap.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            bitmap.interpolationQuality = .high
+            bitmap.scaleBy(x: CGFloat(w) / size.width, y: CGFloat(h) / size.height)
+            job.draw(in: bitmap)
+            guard let raster = bitmap.makeImage() else { throw PDFToolError.writeFailed }
+
+            // Encode to JPEG and draw the decoded-from-JPEG image, so the PDF embeds the JPEG bytes as-is.
+            let jpeg = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(jpeg, UTType.jpeg.identifier as CFString, 1, nil)
+            else { throw PDFToolError.writeFailed }
+            CGImageDestinationAddImage(dest, raster, [kCGImageDestinationLossyCompressionQuality: s.quality] as CFDictionary)
+            guard CGImageDestinationFinalize(dest),
+                  let src = CGImageSourceCreateWithData(jpeg, nil),
+                  let image = CGImageSourceCreateImageAtIndex(src, 0, nil)
+            else { throw PDFToolError.writeFailed }
+
+            var box = CGRect(origin: .zero, size: size)
+            let boxData = Data(bytes: &box, count: MemoryLayout<CGRect>.size) as CFData
+            ctx.beginPDFPage([kCGPDFContextMediaBox: boxData] as CFDictionary)
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: box)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+        return out as Data
     }
 
     // MARK: Protect / unlock

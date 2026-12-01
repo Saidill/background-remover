@@ -6,7 +6,9 @@ import PDFKit
 enum Fixture {
     /// `count` pages, each with the text "MARKER-<n>" (1-based) near the top-left.
     /// `image` adds a large noisy photo-like image to every page (so compression has something to do).
-    static func pdf(pages count: Int, size: CGSize = CGSize(width: 612, height: 792), image: Bool = false) -> Data {
+    /// `vectors` adds that many random line segments per page (a graphics-heavy page, like a CAD plan or map).
+    static func pdf(pages count: Int, size: CGSize = CGSize(width: 612, height: 792), image: Bool = false,
+                    vectors: Int = 0) -> Data {
         let data = NSMutableData()
         var box = CGRect(origin: .zero, size: size)
         let ctx = CGContext(consumer: CGDataConsumer(data: data)!, mediaBox: &box, nil)!
@@ -18,6 +20,17 @@ enum Fixture {
             ctx.textPosition = CGPoint(x: 60, y: size.height - 80)
             CTLineDraw(line, ctx)
             if let photo { ctx.draw(photo, in: CGRect(x: 60, y: 60, width: 420, height: 420)) }
+            var seed: UInt32 = UInt32(n)
+            func next() -> CGFloat {
+                seed = seed &* 1_664_525 &+ 1_013_904_223
+                return CGFloat(seed >> 8) / CGFloat(1 << 24)
+            }
+            for _ in 0..<vectors {
+                ctx.setStrokeColor(CGColor(srgbRed: next(), green: next(), blue: next(), alpha: 1))
+                ctx.move(to: CGPoint(x: next() * size.width, y: next() * size.height))
+                ctx.addLine(to: CGPoint(x: next() * size.width, y: next() * size.height))
+                ctx.strokePath()
+            }
             ctx.endPDFPage()
         }
         ctx.closePDF()

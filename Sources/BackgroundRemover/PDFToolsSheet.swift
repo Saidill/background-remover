@@ -29,7 +29,7 @@ enum PDFTool: String, CaseIterable, Identifiable {
         switch self {
         case .organize: return "Reorder, rotate, delete"
         case .split: return "Pages into separate files"
-        case .compress: return "Smaller file, same text"
+        case .compress: return "Reduce file size"
         case .pageNumbers: return "Number every page"
         case .watermark: return "Stamp text on pages"
         case .protect: return "Add a password"
@@ -66,6 +66,13 @@ enum PDFTool: String, CaseIterable, Identifiable {
     var usesTargetPages: Bool { self == .pageNumbers || self == .watermark }
 }
 
+enum CompressMode: String, CaseIterable, Identifiable {
+    case preset = "Preset"
+    case target = "Target size"
+    case custom = "Custom"
+    var id: String { rawValue }
+}
+
 /// A page in the Organize grid: which source page and its extra rotation.
 struct OrganizeTile: Identifiable, Equatable {
     let id = UUID()
@@ -94,8 +101,14 @@ final class PDFToolsModel: ObservableObject {
     @Published var splitEvery = 2 { didSet { saved = nil } }
 
     // Compress
-    @Published var level: CompressLevel = .recommended { didSet { saved = nil } }
-    @Published private(set) var compressed: [CompressLevel: Data] = [:]
+    @Published var compressMode: CompressMode = .preset { didSet { compressChanged() } }
+    @Published var level: CompressLevel = .recommended { didSet { compressChanged() } }
+    @Published var sizeLimitText = "1 MB" { didSet { compressChanged() } }
+    @Published var allowPageImages = true { didSet { compressChanged() } }
+    @Published var grayscale = false { didSet { compressChanged() } }
+    @Published var custom = CompressSettings() { didSet { compressChanged() } }
+    /// Measured results, so sizes show before saving and saving reuses them.
+    @Published private(set) var compressResults: [CompressRequest: CompressResult] = [:]
     private var compressTask: Task<Void, Never>?
 
     // Page numbers & watermark
@@ -153,7 +166,7 @@ final class PDFToolsModel: ObservableObject {
         switch tool {
         case .organize: return !tiles.isEmpty && organizeChanged
         case .split: return splitGroups != nil
-        case .compress: return true
+        case .compress: return compressRequest != nil
         case .pageNumbers: return targetPages != nil
         case .watermark: return targetPages != nil && watermark.isVisible
         case .protect: return passwordProblem == nil
@@ -194,7 +207,7 @@ final class PDFToolsModel: ObservableObject {
         selection = []
         targetText = ""
         compressTask?.cancel()
-        compressed = [:]
+        compressResults = [:]
         thumbnails = []
         pageSizes = []
         decorated = [:]
@@ -261,17 +274,62 @@ final class PDFToolsModel: ObservableObject {
 
     // MARK: Compress
 
-    /// Measures all three levels in the background so the real sizes show before saving.
-    private func measureCompression() {
-        guard let data, !locked, compressed.count < CompressLevel.allCases.count else { return }
+    /// What saving would do with the current Compress settings; nil when the size limit is invalid.
+    var compressRequest: CompressRequest? {
+        switch compressMode {
+        case .preset: return .level(level)
+        case .target:
+            return parseByteSize(sizeLimitText).map {
+                .target(bytes: $0, allowPageImages: allowPageImages, grayscale: allowPageImages && grayscale)
+            }
+        case .custom:
+            var s = custom
+            if s.method == .images { s.grayscale = false }
+            return .custom(s)
+        }
+    }
+
+    /// Whether saving might turn pages into pictures (so text would no longer be selectable).
+    var mayRasterize: Bool {
+        guard tool == .compress else { return false }
+        switch compressRequest {
+        case .target(_, let allowPageImages, _): return allowPageImages
+        case .custom(let s): return s.method == .pageImages
+        default: return false
+        }
+    }
+
+    private func compressChanged() {
+        saved = nil
+        if tool == .compress { measureCompression(debounce: compressMode != .preset) }
+    }
+
+    /// Measures in the background so real sizes show before saving: every preset (so they can be compared),
+    /// plus the current target or custom settings (debounced while a slider moves).
+    private func measureCompression(debounce: Bool = false) {
+        guard let data, !locked else { return }
+        var wanted = CompressLevel.allCases.map { CompressRequest.level($0) }
+        if let current = compressRequest {
+            wanted.removeAll { $0 == current }
+            wanted.insert(current, at: 0) // current first
+        }
+        // Keep the presets and the current request; drop stale target/custom results (they hold whole files).
+        compressResults = compressResults.filter { key, _ in
+            if case .level = key { return true }
+            return key == compressRequest
+        }
+        let pending = wanted.filter { compressResults[$0] == nil }
+        guard !pending.isEmpty else { compressTask?.cancel(); return }
         compressTask?.cancel()
         compressTask = Task {
-            for level in CompressLevel.allCases where compressed[level] == nil {
+            if debounce { try? await Task.sleep(for: .milliseconds(350)) }
+            for request in pending {
+                guard !Task.isCancelled else { return }
                 let result = await Task.detached(priority: .userInitiated) {
-                    try? PDFTools.compress(data, level: level)
+                    try? PDFTools.compress(data, request)
                 }.value
                 guard !Task.isCancelled, self.data == data else { return }
-                if let result { compressed[level] = result }
+                if let result { compressResults[request] = result }
             }
         }
     }
@@ -375,8 +433,8 @@ final class PDFToolsModel: ObservableObject {
             let groups = splitGroups ?? []
             return { try PDFTools.split($0, groups: groups) }
         case .compress:
-            let level = level, cached = compressed[level]
-            return { data in [try cached ?? PDFTools.compress(data, level: level)] }
+            let request = compressRequest ?? .level(level), cached = compressResults[request]
+            return { data in [try (cached ?? PDFTools.compress(data, request)).data] }
         case .pageNumbers:
             let style = numberStyle, pages = targetPages
             return { [try PDFTools.addPageNumbers($0, style: style, pages: pages)] }
@@ -499,7 +557,9 @@ struct PDFToolsSheet: View {
                 Button("SHOW IN FINDER") { NSWorkspace.shared.activateFileViewerSelecting(saved.urls) }
                     .buttonStyle(.plain).font(Theme.mono(9)).foregroundStyle(Theme.accent)
             } else {
-                Text("EVERYTHING RUNS ON THIS MAC · TEXT STAYS SELECTABLE").font(Theme.mono(9)).foregroundStyle(Theme.sky)
+                Text(model.mayRasterize ? "EVERYTHING RUNS ON THIS MAC"
+                                        : "EVERYTHING RUNS ON THIS MAC · TEXT STAYS SELECTABLE")
+                    .font(Theme.mono(9)).foregroundStyle(Theme.sky)
             }
             Spacer()
             Button(model.saved == nil ? "CANCEL" : "DONE") { dismiss() }
@@ -748,8 +808,21 @@ private struct PDFToolsOptions: View {
     // MARK: Compress
 
     private var compress: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(number: 1, title: "Reduce size")
+                SegmentedBar(options: CompressMode.allCases.map { ($0, $0.rawValue) }, selection: $model.compressMode)
+            }
+            switch model.compressMode {
+            case .preset: compressPresets
+            case .target: compressTarget
+            case .custom: compressCustom
+            }
+        }
+    }
+
+    private var compressPresets: some View {
         VStack(alignment: .leading, spacing: 10) {
-            SectionHeader(number: 1, title: "Compression")
             ForEach(CompressLevel.allCases) { level in
                 let selected = model.level == level
                 Button { model.level = level } label: {
@@ -757,7 +830,7 @@ private struct PDFToolsOptions: View {
                         HStack {
                             Text(level.rawValue.uppercased()).font(.system(size: 10, weight: .heavy)).tracking(1)
                             Spacer()
-                            Text(sizeText(level)).font(Theme.mono(10, .bold))
+                            Text(sizeText(.level(level))).font(Theme.mono(10, .bold))
                                 .foregroundStyle(selected ? Theme.paper : Theme.sky)
                         }
                         Text(level.note).font(.system(size: 10)).foregroundStyle(Theme.sky.opacity(0.8))
@@ -776,10 +849,107 @@ private struct PDFToolsOptions: View {
         }
     }
 
-    private func sizeText(_ level: CompressLevel) -> String {
-        guard let out = model.compressed[level] else { return "MEASURING…" }
-        let saving = model.bytes > 0 ? 100 - out.count * 100 / model.bytes : 0
-        return saving > 0 ? "\(ExportSheet.format(bytes: out.count)) · −\(saving)%" : "ALREADY SMALL"
+    private static let sizeChips = ["200 KB", "500 KB", "1 MB", "2 MB", "5 MB"]
+
+    private var compressTarget: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(number: 2, title: "Maximum size")
+                HStack(spacing: 6) {
+                    ForEach(Self.sizeChips, id: \.self) { chip in
+                        Button(chip) { model.sizeLimitText = chip }
+                            .buttonStyle(OutlineButtonStyle(
+                                active: parseByteSize(model.sizeLimitText) == parseByteSize(chip)))
+                    }
+                }
+                field("e.g. 750 KB or 1.5 MB", text: $model.sizeLimitText,
+                      invalid: parseByteSize(model.sizeLimitText) == nil)
+                note("For upload forms with a size limit. Picks the best quality that still fits.")
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(number: 3, title: "If needed")
+                Toggle(isOn: $model.allowPageImages) {
+                    Text("Turn pages into images when keeping text can't get small enough").font(.system(size: 11))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .toggleStyle(.checkbox)
+                Toggle(isOn: $model.grayscale) { Text("Grayscale page images (smaller)").font(.system(size: 11)) }
+                    .toggleStyle(.checkbox)
+                    .disabled(!model.allowPageImages)
+                    .padding(.leading, 18)
+            }
+            compressResult
+        }
+    }
+
+    private var compressCustom: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeader(number: 2, title: "Method")
+                SegmentedBar(options: CompressSettings.Method.allCases.map { ($0, $0.rawValue) },
+                             selection: $model.custom.method)
+                note(model.custom.method == .images
+                     ? "Re-encodes the images inside the PDF. Text and vector drawings stay sharp and selectable."
+                     : "Each page becomes one JPEG: strongest for scans and graphics-heavy pages. Text is no longer selectable; links and form fields are dropped.")
+            }
+            VStack(alignment: .leading, spacing: 14) {
+                SectionHeader(number: 3, title: "Quality")
+                FlatSlider(title: model.custom.method == .images ? "Image resolution" : "Page resolution",
+                           value: Binding(get: { Double(model.custom.dpi) }, set: { model.custom.dpi = Int($0) }),
+                           range: 40...300, step: 1) { "\(Int($0)) DPI" }
+                FlatSlider(title: "JPEG quality", value: $model.custom.quality, range: 0.1...0.95, step: 0.05) {
+                    "\(Int(($0 * 100).rounded()))%"
+                }
+                if model.custom.method == .pageImages {
+                    Toggle(isOn: $model.custom.grayscale) { Text("Grayscale").font(.system(size: 11)) }
+                        .toggleStyle(.checkbox)
+                }
+                note("150 DPI is sharp on screen; 96 DPI is fine for reading; below 72 DPI small text gets hard to read.")
+            }
+            compressResult
+        }
+    }
+
+    /// The measured outcome of the current target or custom settings.
+    private var compressResult: some View {
+        let request = model.compressRequest
+        let result = request.flatMap { model.compressResults[$0] }
+        return VStack(alignment: .leading, spacing: 4) {
+            if request == nil {
+                Text("ENTER A SIZE").font(Theme.mono(10, .bold)).foregroundStyle(Color(hex: 0xFF6B6B))
+            } else if let result {
+                let color = result.fits ? Color(hex: 0x3DDC97) : Color(hex: 0xFFB84D)
+                Text(verbatim: "→ \(ExportSheet.format(bytes: result.data.count))  \(savingText(result.data.count))")
+                    .font(Theme.mono(12, .bold)).foregroundStyle(color)
+                if !result.fits {
+                    Text("Can't get under the limit; this is the smallest possible.")
+                        .font(.system(size: 11)).foregroundStyle(color)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Text(result.settings?.summary ?? "Already small enough: saved unchanged.")
+                    .font(Theme.mono(10)).foregroundStyle(Theme.sky)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressLine(active: true).frame(width: 60)
+                    Text("MEASURING…").font(Theme.mono(10, .bold)).foregroundStyle(Theme.sky)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(Rectangle().strokeBorder(Theme.line))
+    }
+
+    private func savingText(_ bytes: Int) -> String {
+        // Round the saving down, so a file that shrank to 0.9% shows −99%, never −100%.
+        let saving = model.bytes > 0 ? Int((1 - Double(bytes) / Double(model.bytes)) * 100) : 0
+        return saving > 0 ? "−\(saving)%" : ""
+    }
+
+    private func sizeText(_ request: CompressRequest) -> String {
+        guard let out = model.compressResults[request]?.data else { return "MEASURING…" }
+        let saving = savingText(out.count)
+        return saving.isEmpty ? "ALREADY SMALL" : "\(ExportSheet.format(bytes: out.count)) · \(saving)"
     }
 
     // MARK: Page numbers
